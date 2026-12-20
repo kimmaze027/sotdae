@@ -6,6 +6,7 @@ import {
   EMPTY_PREFS,
   MAX_MUTED_SESSIONS,
   forgetHost,
+  fromPairedHost,
   isSessionMuted,
   notificationTarget,
   parsePrefs,
@@ -75,4 +76,12 @@ test('a tapped notification opens a session only on a paired host', () => {
   assert.equal(notificationTarget({ hostId: 'host-a' }, paired), null);
   assert.equal(notificationTarget(null, paired), null);
   assert.equal(notificationTarget('host-a', paired), null);
+});
+
+test('a notification from a host that is not paired here, such as a forgotten one, is not shown', () => {
+  const paired = (hostId: string) => hostId === 'host-a';
+  assert.equal(fromPairedHost({ type: 'approval', hostId: 'host-a', sessionId: 's' }, paired), true);
+  assert.equal(fromPairedHost({ type: 'approval', hostId: 'host-b', sessionId: 's' }, paired), false);
+  assert.equal(fromPairedHost({ hostId: 7 }, paired), false);
+  assert.equal(fromPairedHost(undefined, paired), false);
 });
