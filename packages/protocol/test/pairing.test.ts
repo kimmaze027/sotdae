@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import {
   CloseCode,
@@ -12,6 +13,8 @@ import {
 import { ProtocolError } from '../src/messages.ts';
 import { PairingUriError, decodePairingUri, encodePairingUri, type PairingOffer } from '../src/pairing.ts';
 import { toBase64Url, utf8Encode } from '../src/bytes.ts';
+import { fingerprint } from '../src/noise.ts';
+import { cleanName, escapeUnprintable, isPrintable } from '../src/text.ts';
 
 const offer: PairingOffer = {
   hostName: 'Studio Mac & co',
@@ -55,4 +58,32 @@ test('handshake frames carry a version byte', () => {
   assert.deepEqual(unframeHandshake(framed), Uint8Array.of(5, 6));
   assert.throws(() => unframeHandshake(Uint8Array.of(2, 5, 6)), ProtocolError);
   assert.equal(CloseCode.handshakeFailed, 4001);
+});
+
+test('names that reach a person must be printable', () => {
+  const token = toBase64Url(new Uint8Array(32));
+  for (const deviceName of ['phone\x1b[2K\rforged', 'a\nb', 'evil\u202Eenohp', 'x\u0085', 'zero\u200Bwidth', 'line\u2028sep']) {
+    const payload = { kind: 'pair' as const, deviceName, token };
+    assert.throws(() => decodePayload(initiatorPayloadSchema, utf8Encode(JSON.stringify(payload))), ProtocolError, JSON.stringify(deviceName));
+    assert.throws(() => encodePairingUri({ ...offer, hostName: deviceName }), PairingUriError);
+    assert.throws(() => decodePairingUri(encodePairingUri(offer).replace(/n=[^&]+/, `n=${encodeURIComponent(deviceName)}`)), PairingUriError);
+  }
+  for (const deviceName of ['Pixel 9', "Kim’s iPhone", '김의 폰', 'Café ☕']) {
+    const payload = { kind: 'pair' as const, deviceName, token };
+    assert.equal(decodePayload(initiatorPayloadSchema, encodePayload(initiatorPayloadSchema, payload)).deviceName, deviceName);
+  }
+});
+
+test('cleanName and escapeUnprintable make any name safe to show', () => {
+  assert.equal(cleanName('  my\x1b[31m\tphone\r\n ', 64, 'phone'), 'my [31m phone');
+  assert.equal(cleanName('\u202E\u200B', 64, 'phone'), 'phone');
+  assert.equal(cleanName('ab😀cd', 3, 'x'), 'ab', 'does not split a surrogate pair');
+  assert.equal(isPrintable(cleanName('a\u0000b\u2029c', 64, 'x')), true);
+  assert.equal(escapeUnprintable('ok\x1b[2K\r\u202E'), 'ok\\u{1b}[2K\\u{d}\\u{202e}');
+});
+
+test('fingerprint is the first 8 bytes of SHA-256 in groups of 4 hex digits', () => {
+  const key = new Uint8Array(32).fill(7);
+  const hex = createHash('sha256').update(key).digest('hex').slice(0, 16);
+  assert.equal(fingerprint(key), hex.match(/.{4}/g)!.join('-'));
 });

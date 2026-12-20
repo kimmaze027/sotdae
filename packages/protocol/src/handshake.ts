@@ -8,6 +8,7 @@
 import { z } from 'zod';
 import { concatBytes, utf8Decode, utf8Encode } from './bytes.ts';
 import { ProtocolError } from './messages.ts';
+import { printableText } from './text.ts';
 
 export const HANDSHAKE_VERSION = 1;
 /** Bound into the Noise handshake hash so keys never mix with another protocol. */
@@ -15,24 +16,32 @@ export const NOISE_PROLOGUE = utf8Encode('sotdae handshake v1');
 /** Length in bytes of the one-time pairing token. */
 export const PAIRING_TOKEN_BYTES = 32;
 
-/** WebSocket close codes the host uses (4000-4999 is the application range). */
+/**
+ * WebSocket close codes the host uses (4000-4999 is the application range).
+ * Close frames are not authenticated: whoever answers the address can send
+ * any of them, so a client uses them only to describe a failure and retries.
+ * Failures the host must be able to prove travel inside the Noise channel
+ * (message 2, or an `error` message before the close).
+ */
 export const CloseCode = {
   normal: 1000,
   goingAway: 1001,
+  /** The host could not send a message it should have sent (a bug). */
+  internalError: 1011,
   protocolError: 4000,
   /** Noise message 1 could not be decrypted: wrong host key or corrupted frame. */
   handshakeFailed: 4001,
   /** The host answered message 2 with ok=false (see the reason in the payload). */
   notAuthorized: 4003,
   handshakeTimeout: 4008,
-  /** The device was revoked while connected. */
+  /** The device was revoked; the host sends an `error` with code `revoked` first. */
   revoked: 4009,
   unsupportedVersion: 4010,
   /** The host has too many connections in progress. */
   busy: 4013,
 } as const;
 
-const deviceName = z.string().min(1).max(64);
+const deviceName = printableText(1, 64);
 
 export const initiatorPayloadSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('connect'), deviceName }),
@@ -49,7 +58,7 @@ export const rejectReasonSchema = z.enum(['unknown_device', 'pairing_invalid', '
 export const responderPayloadSchema = z.discriminatedUnion('ok', [
   z.object({
     ok: z.literal(true),
-    host: z.object({ name: z.string().max(256), id: z.string().max(64) }),
+    host: z.object({ name: printableText(1, 256), id: z.string().max(64) }),
   }),
   z.object({ ok: z.literal(false), reason: rejectReasonSchema }),
 ]);

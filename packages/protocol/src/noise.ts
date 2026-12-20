@@ -51,6 +51,19 @@ export function publicKeyFromSecret(secretKey: Uint8Array): Uint8Array {
   return x25519.getPublicKey(secretKey);
 }
 
+/**
+ * Short, human-comparable fingerprint of a public key: the first 8 bytes of
+ * its SHA-256 as 16 hex digits in groups of 4. The host's id is the
+ * fingerprint of its static key, and a device's id that of its key, so either
+ * side can compute the other's id from the key it holds.
+ */
+export function fingerprint(publicKey: Uint8Array): string {
+  const digest = sha256(publicKey);
+  let hex = '';
+  for (let i = 0; i < 8; i++) hex += digest[i]!.toString(16).padStart(2, '0');
+  return hex.match(/.{4}/g)!.join('-');
+}
+
 function dh(secretKey: Uint8Array, publicKey: Uint8Array): Uint8Array {
   try {
     // Rejects low-order points (an all-zero result) by throwing.

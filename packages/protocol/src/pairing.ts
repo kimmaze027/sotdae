@@ -8,6 +8,7 @@
 import { fromBase64, toBase64Url } from './bytes.ts';
 import { KEY_LENGTH } from './noise.ts';
 import { PAIRING_TOKEN_BYTES } from './handshake.ts';
+import { isPrintable } from './text.ts';
 
 export const PAIRING_URI_PREFIX = 'sotdae://pair?';
 export const PAIRING_URI_VERSION = 1;
@@ -30,7 +31,13 @@ export class PairingUriError extends Error {
 const ADDRESS = /^[A-Za-z0-9.:%-]{1,253}$/;
 const MAX_ADDRESSES = 8;
 
+const MAX_HOST_NAME = 256;
+
 export function encodePairingUri(offer: PairingOffer): string {
+  const name = offer.hostName;
+  if (name.length === 0 || name.length > MAX_HOST_NAME || !isPrintable(name)) {
+    throw new PairingUriError('invalid host name');
+  }
   const params: [string, string][] = [
     ['v', String(PAIRING_URI_VERSION)],
     ['n', offer.hostName],
@@ -68,7 +75,9 @@ export function decodePairingUri(uri: string): PairingOffer {
     throw new PairingUriError('this pairing code needs a newer version of Sotdae');
   }
   const hostName = params.get('n') ?? '';
-  if (hostName.length === 0 || hostName.length > 256) throw new PairingUriError('invalid host name');
+  if (hostName.length === 0 || hostName.length > MAX_HOST_NAME || !isPrintable(hostName)) {
+    throw new PairingUriError('invalid host name');
+  }
   const addresses = (params.get('a') ?? '').split(',').filter((a) => a.length > 0);
   if (addresses.length === 0 || addresses.length > MAX_ADDRESSES || !addresses.every((a) => ADDRESS.test(a))) {
     throw new PairingUriError('invalid host addresses');
