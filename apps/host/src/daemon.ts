@@ -3,10 +3,10 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import type { Server } from 'node:net';
-import { encodePairingUri } from '@sotdae/protocol';
-import { listenControl, type ControlHandler } from './control.ts';
+import { encodePairingUri, escapeUnprintable, fingerprint } from '@sotdae/protocol';
+import { assertNoDaemon, listenControl, type ControlHandler } from './control.ts';
 import { DeviceStore } from './devices.ts';
-import { fingerprint, loadOrCreateHostKey } from './keys.ts';
+import { loadOrCreateHostKey } from './keys.ts';
 import type { Logger } from './log.ts';
 import { displayHostName, lanAddresses } from './network.ts';
 import { DEFAULT_PAIRING_TTL_MS, PairingTokens } from './pairing.ts';
@@ -27,6 +27,7 @@ export interface DaemonOptions {
   /** Address to listen on; all interfaces by default. */
   listen: string;
   log: Logger;
+  /** Name shown on the phone; printable, 1-64 characters. Default: the computer's name. */
   hostName?: string;
   /** Test seams. */
   spawn?: SpawnPty;
@@ -44,6 +45,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const { log } = options;
   ensureStateDir(options.stateDir);
   const files = paths(options.stateDir);
+  await assertNoDaemon(files.controlSocket);
   const hostKey = loadOrCreateHostKey(files.hostKey, log.warn);
   const hostId = fingerprint(hostKey.publicKey);
   const hostName = options.hostName ?? displayHostName();
@@ -56,6 +58,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const sessions = new SessionManager({
     defaultCwd: homedir(),
     env: sessionEnv(process.env, path),
+    log,
     ...(options.spawn ? { spawn: options.spawn } : {}),
   });
   const server = new HostServer({
@@ -87,10 +90,17 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
             connections: server.connectionCount,
           },
         });
-      case 'revoked': {
-        const disconnected = server.disconnectDevice(request.deviceId);
-        if (disconnected > 0) log.info(`revoked device ${request.deviceId}: closed ${disconnected} connection(s)`);
-        return reply({ ok: true, disconnected });
+      case 'revoke': {
+        let removed;
+        try {
+          removed = devices.revoke(request.device);
+        } catch (error) {
+          return reply({ ok: false, error: (error as Error).message });
+        }
+        if (!removed) return reply({ ok: false, error: `No paired device matches "${request.device}".` });
+        const disconnected = server.disconnectDevice(removed.id);
+        log.info(`revoked ${escapeUnprintable(removed.name)} (${removed.id}); closed ${disconnected} connection(s)`);
+        return reply({ ok: true, revoked: { id: removed.id, name: removed.name }, disconnected });
       }
       case 'pair': {
         const ttl = Math.min(Math.max(request.ttlMs ?? DEFAULT_PAIRING_TTL_MS, 10_000), MAX_PAIRING_TTL_MS);

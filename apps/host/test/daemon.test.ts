@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { statSync } from 'node:fs';
 import { test } from 'node:test';
-import { decodePairingUri, generateKeyPair, SotdaeClient } from '@sotdae/protocol';
+import { decodePairingUri, generateKeyPair, SotdaeClient, type CloseInfo } from '@sotdae/protocol';
 import { controlRequest, type ControlMessage, type PairingInfo } from '../src/control.ts';
 import { startDaemon } from '../src/daemon.ts';
 import { DeviceStore } from '../src/devices.ts';
@@ -72,10 +72,25 @@ test('pair through the control socket, connect, and revoke', async () => {
     }).done;
     assert.ok(status && typeof status === 'object' && 'connections' in status && status.connections === 1);
 
-    const closed = new Promise<number>((resolve) => client.onClose((closeInfo) => resolve(closeInfo.code)));
-    const device = new DeviceStore(files.devices).revoke(paired.device.id.slice(0, 6))!;
-    await controlRequest(files.controlSocket, { op: 'revoked', deviceId: device.id }, () => true).done;
-    assert.equal(await closed, 4009);
+    // `devices revoke` goes through the daemon, which edits the file and
+    // closes the connection in one step.
+    const closed = new Promise<CloseInfo>((resolve) => client.onClose(resolve));
+    let answer: ControlMessage | undefined;
+    await controlRequest(files.controlSocket, { op: 'revoke', device: paired.device.id.slice(0, 6) }, (message) => {
+      answer = message;
+      return true;
+    }).done;
+    assert.deepEqual(answer, { ok: true, revoked: { id: paired.device.id, name: 'iPhone' }, disconnected: 1 });
+    const closeInfo = await closed;
+    assert.equal(closeInfo.code, 4009);
+    assert.equal(closeInfo.hostError?.code, 'revoked', 'the revocation arrived inside the channel');
+    assert.equal(new DeviceStore(files.devices).list().length, 0);
+
+    await controlRequest(files.controlSocket, { op: 'revoke', device: paired.device.id }, (message) => {
+      answer = message;
+      return true;
+    }).done;
+    assert.deepEqual(answer, { ok: false, error: `No paired device matches "${paired.device.id}".` });
   } finally {
     await daemon.close();
     remove();

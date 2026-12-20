@@ -37,7 +37,7 @@ pnpm host status
 
 | Command | Options |
 | --- | --- |
-| `start` | `--port <n>` (default 7310), `--listen <address>` (default `0.0.0.0`) |
+| `start` | `--port <n>` (default 7310), `--listen <address>` (default `0.0.0.0`), `--name <name>` (host name shown on the phone; default: the computer's name) |
 | `pair` | `--ttl <seconds>` (default 300), `--address <addr>` (repeatable; overrides the detected LAN addresses), `--uri` (also print the code as text) |
 | `devices list` | `--json` |
 | all | `--state-dir <dir>` or `SOTDAE_HOST_HOME` |
@@ -54,8 +54,12 @@ stops.
 `pair` asks the running daemon for a one-time code that expires after five
 minutes, shows it as a QR code, and waits until a phone uses it. Anyone who
 sees the code before it is used can pair, so do not show it in a screen share.
-Check `devices list` now and then and revoke devices you do not recognize;
-revoking closes their live connections at once.
+When a phone pairs, `pair` prints its name and device id. The name is whatever
+the phone chose; the id is derived from the phone's key, and the app shows the
+same id on its pair screen, so compare the two. Check `devices list` now and
+then and revoke devices you do not recognize. While the daemon runs, `devices
+revoke` goes through it, so the device is removed and its live connections are
+closed in one step.
 
 ### Running in the background
 

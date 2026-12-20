@@ -80,8 +80,8 @@ test('a fake agent CLI runs to completion and reports its exit code', async () =
 
 test('attach replays from a sequence number and reports truncation', async () => {
   const { dir, remove } = tempDir();
-  // A tiny buffer forces old output out.
-  const manager = new SessionManager({ defaultCwd: dir, bufferBytes: 2048 });
+  // A tiny buffer forces old output out; no merging, so it holds several messages.
+  const manager = new SessionManager({ defaultCwd: dir, bufferBytes: 2048, coalesceMs: 0 });
   const script = 'for (let i = 0; i < 200; i++) process.stdout.write(`line ${i} ${"x".repeat(40)}\\n`); setTimeout(() => {}, 200);';
   const info = manager.create({ command: [process.execPath, '-e', script], title: 'spam', cols: 80, rows: 24 });
   await collect(manager, info.id, (events) => events.some((e) => e.t === 'exit'));
@@ -126,5 +126,32 @@ test('shutdown ends running sessions', async () => {
   manager.create({ command: ['/bin/cat'], title: 'cat', cols: 80, rows: 24 });
   await manager.shutdown();
   assert.deepEqual(manager.list().map((s) => s.state), ['exited', 'exited']);
+  remove();
+});
+
+test('output that arrives in a burst is merged into few messages', async () => {
+  const { dir, remove } = tempDir();
+  const manager = new SessionManager({ defaultCwd: dir, coalesceMs: 50 });
+  const script = 'for (let i = 0; i < 500; i++) process.stdout.write("x"); setTimeout(() => {}, 200);';
+  const info = manager.create({ command: [process.execPath, '-e', script], title: 'burst', cols: 80, rows: 24 });
+  const { events } = await collect(manager, info.id, (all) => all.some((e) => e.t === 'exit'));
+  assert.equal(text(events).replace(/\s/g, ''), 'x'.repeat(500));
+  assert.ok(events.filter((e) => e.t === 'output').length <= 5, `got ${events.length} messages`);
+  assertContiguous(events);
+  remove();
+});
+
+test('the replay buffer is bounded by message count, not just bytes', async () => {
+  const { dir, remove } = tempDir();
+  const manager = new SessionManager({ defaultCwd: dir, coalesceMs: 0, bufferEvents: 5 });
+  const script = 'let i = 0; const t = setInterval(() => { process.stdout.write("."); if (++i === 30) clearInterval(t); }, 5);';
+  const info = manager.create({ command: [process.execPath, '-e', script], title: 'drip', cols: 80, rows: 24 });
+  await collect(manager, info.id, (all) => all.some((e) => e.t === 'exit'));
+  const last = manager.list()[0]!.lastSeq;
+  assert.ok(last > 5, `expected more than 5 messages, got ${last}`);
+  const replay = manager.attach(info.id, 1, () => {});
+  assert.equal(replay.truncated, true);
+  assert.equal(replay.replay.length, 5);
+  assert.equal(replay.replay.at(-1)!.seq, last);
   remove();
 });

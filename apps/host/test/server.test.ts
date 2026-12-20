@@ -1,21 +1,37 @@
 // Host-to-client integration over a real TCP socket: the same client code the
 // phone runs, talking to the real server, sessions, and pseudo-terminals.
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { connect as netConnect, type Socket } from 'node:net';
+import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import {
   CloseCode,
   ConnectError,
+  MAX_MESSAGE_BYTES,
+  MAX_NOISE_MESSAGE,
   RequestError,
+  decodePayload,
+  decodeServerMessage,
+  encodeClientMessage,
+  encodeServerMessage,
   frameHandshake,
   generateKeyPair,
   IKInitiator,
   NOISE_PROLOGUE,
   encodePayload,
   initiatorPayloadSchema,
+  responderPayloadSchema,
   toBase64Url,
+  unframeHandshake,
+  type CloseInfo,
+  type KeyPair,
+  type SessionInfo,
   type SotdaeClient,
+  type TransportSession,
 } from '@sotdae/protocol';
-import { connect, startTestHost, waitForOutput, type TestHost } from './helpers.ts';
+import { connect, startTestHost, tempDir, waitForOutput, type TestHost } from './helpers.ts';
 
 let host: TestHost;
 before(async () => {
@@ -186,10 +202,183 @@ test('a silent connection is closed by the handshake timeout', async () => {
 test('revoking a device closes its connection and blocks reconnects', async () => {
   const { client, deviceKey } = await pairNewDevice('lost phone');
   const device = host.devices.findByKey(deviceKey.publicKey)!;
-  const closed = new Promise<number>((resolve) => client.onClose((info) => resolve(info.code)));
+  const closed = new Promise<CloseInfo>((resolve) => client.onClose(resolve));
   host.devices.revoke(device.id);
   assert.equal(host.server.disconnectDevice(device.id), 1);
-  assert.equal(await closed, CloseCode.revoked);
+  const info = await closed;
+  assert.equal(info.code, CloseCode.revoked);
+  assert.equal(info.hostError?.code, 'revoked');
   const error = await expectConnectError(connect(host, { deviceKey }));
   assert.equal(error.rejectReason, 'unknown_device');
+});
+
+/** Message 1 of a `connect` handshake from `deviceKey`, and the initiator that wrote it. */
+function connectMessage1(deviceKey: KeyPair): { initiator: IKInitiator; frame: Uint8Array } {
+  const initiator = new IKInitiator({ prologue: NOISE_PROLOGUE, staticKey: deviceKey, remoteStaticKey: host.hostKey.publicKey });
+  const frame = frameHandshake(initiator.writeMessage1(encodePayload(initiatorPayloadSchema, { kind: 'connect', deviceName: 'phone' })));
+  return { initiator, frame };
+}
+
+/**
+ * Sends message 1, and after message 2 calls `next` with the decoded payload
+ * and transport, and sends what it returns. Resolves with every later frame
+ * and the close code.
+ */
+function handshakeThen(
+  frame: Uint8Array,
+  initiator: IKInitiator | null,
+  next: (session: TransportSession | null) => Uint8Array,
+): Promise<{ code: number; after: Uint8Array[]; session: TransportSession | null }> {
+  return new Promise((resolve) => {
+    const socket = new WebSocket(host.url);
+    socket.binaryType = 'arraybuffer';
+    let session: TransportSession | null = null;
+    let gotMessage2 = false;
+    const after: Uint8Array[] = [];
+    socket.onopen = () => socket.send(frame);
+    socket.onmessage = (event) => {
+      const bytes = new Uint8Array(event.data as ArrayBuffer);
+      if (gotMessage2) return void after.push(bytes);
+      gotMessage2 = true;
+      if (initiator) {
+        const read = initiator.readMessage2(unframeHandshake(bytes));
+        assert.equal(decodePayload(responderPayloadSchema, read.payload).ok, true);
+        session = read.session;
+      }
+      socket.send(next(session));
+    };
+    socket.onclose = (event) => resolve({ code: event.code, after, session });
+  });
+}
+
+test('a replayed connect message 1 gets message 2 but nothing else', async () => {
+  const { client, deviceKey } = await pairNewDevice('replay target');
+  client.close();
+  const device = () => host.devices.findByKey(deviceKey.publicKey)!;
+  const lastSeen = device().lastSeenAt;
+  assert.notEqual(lastSeen, null);
+
+  // The attacker has the frame but not the ephemeral secret behind it, so it
+  // cannot read message 2 or produce a valid transport frame.
+  const { frame } = connectMessage1(deviceKey);
+  const replayed = await handshakeThen(frame, null, () => encodeClientMessage({ t: 'hello', versions: [1], client: { name: 'x', version: '0' } }));
+  assert.equal(replayed.code, CloseCode.protocolError);
+  assert.equal(replayed.after.length, 0);
+  const guessed = await handshakeThen(frame, null, () => new Uint8Array(64));
+  assert.equal(guessed.code, CloseCode.protocolError);
+  assert.equal(device().lastSeenAt, lastSeen, 'last-seen time unchanged');
+});
+
+test('a device revoked between message 1 and hello is told so inside the channel', async () => {
+  const { client, deviceKey } = await pairNewDevice('revoked mid-handshake');
+  client.close();
+  const id = host.devices.findByKey(deviceKey.publicKey)!.id;
+  const { initiator, frame } = connectMessage1(deviceKey);
+  const result = await handshakeThen(frame, initiator, (session) => {
+    host.devices.revoke(id);
+    return session!.encrypt(encodeClientMessage({ t: 'hello', versions: [1], client: { name: 'test', version: '0' } }));
+  });
+  assert.equal(result.code, CloseCode.revoked);
+  assert.equal(result.after.length, 1);
+  const error = decodeServerMessage(result.session!.decrypt(result.after[0]!));
+  assert.ok(error.t === 'error' && error.code === 'revoked' && !('id' in error && error.id !== undefined));
+});
+
+test('an oversized frame closes the connection', async () => {
+  assert.equal((await sendRaw(new Uint8Array(MAX_NOISE_MESSAGE + 2))).code, 1009);
+});
+
+/** Opens a WebSocket by hand that never answers the host's close frame. */
+function deafSocket(url: string): Promise<Socket> {
+  const { hostname, port } = new URL(url);
+  return new Promise((resolve, reject) => {
+    const socket = netConnect(Number(port), hostname, () => {
+      socket.write(
+        `GET / HTTP/1.1\r\nHost: ${hostname}:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+      );
+    });
+    socket.once('data', (data) => {
+      if (!data.toString('latin1').startsWith('HTTP/1.1 101')) return reject(new Error('upgrade refused'));
+      // A masked binary frame (mask key 0) with 3 bytes that are not a handshake.
+      socket.write(Buffer.from([0x82, 0x83, 0, 0, 0, 0, 1, 2, 3]));
+      resolve(socket);
+    });
+    socket.once('error', reject);
+  });
+}
+
+function silentSocket(url: string): Promise<WebSocket> {
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(url);
+    socket.onopen = () => resolve(socket);
+    socket.onerror = () => reject(new Error('could not open'));
+  });
+}
+
+function closeCode(socket: WebSocket): Promise<number> {
+  return new Promise((resolve) => (socket.onclose = (event) => resolve(event.code)));
+}
+
+test('unauthenticated connections are limited per address, closing ones included', async () => {
+  const limited = await startTestHost({ server: { maxPendingPerAddress: 2, closeTimeoutMs: 300 } });
+  try {
+    // Two refused peers that never finish the closing handshake still hold
+    // this address's quota until the host drops them.
+    const deaf = [await deafSocket(limited.url), await deafSocket(limited.url)];
+    const busy = await silentSocket(limited.url);
+    assert.equal(await closeCode(busy), CloseCode.busy);
+    await Promise.all(deaf.map((socket) => new Promise((resolve) => socket.once('close', resolve))));
+
+    // Once they are gone, the paired phone gets in again.
+    const deviceKey = generateKeyPair();
+    const client = await connect(limited, { deviceKey, token: limited.pairing.issue().token });
+    // Authenticated connections do not count against the limit.
+    const idle = [await silentSocket(limited.url), await silentSocket(limited.url)];
+    const third = await silentSocket(limited.url);
+    assert.equal(await closeCode(third), CloseCode.busy);
+    idle.forEach((socket) => socket.close());
+    assert.ok((await client.ping()) >= 0);
+    client.close();
+  } finally {
+    await limited.close();
+  }
+});
+
+test('session descriptions stay small however long the argv and directory are', async () => {
+  const big = await startTestHost();
+  const { dir, remove } = tempDir();
+  try {
+    let deep = dir;
+    for (let i = 0; i < 4; i++) deep = join(deep, `${i}${'d'.repeat(180)}`);
+    mkdirSync(deep, { recursive: true });
+    const client = await connect(big, { token: big.pairing.issue().token });
+    const args = Array.from({ length: 100 }, (_, i) => `"\x1b${i}${'あ'.repeat(120)}`);
+    const exited = new Set<string>();
+    let latest: SessionInfo[] = [];
+    client.onEvent((event) => {
+      if (event.t !== 'sessions') return;
+      latest = event.sessions;
+      for (const s of event.sessions) if (s.state === 'exited') exited.add(s.id);
+    });
+    for (let i = 0; i < 32; i++) {
+      const info = await client.createSession({ command: ['/bin/sh', '-c', 'sleep 0.3', ...args], cwd: deep, cols: 80, rows: 24 });
+      assert.equal(info.command.at(-1), '\u2026');
+      assert.ok(info.cwd.startsWith('\u2026') && deep.endsWith(info.cwd.slice(1)));
+      assert.ok(!/[\x00-\x1f]/.test(info.command.join('') + info.title));
+    }
+    const listed = await client.listSessions();
+    assert.equal(listed.length, 32);
+    assert.ok(encodeServerMessage({ t: 'sessions', sessions: listed }).length <= MAX_MESSAGE_BYTES);
+    // Every exit broadcasts the full list from a pty callback; the host survives it.
+    const deadline = Date.now() + 10_000;
+    while (exited.size < 32 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(exited.size, 32);
+    assert.equal(latest.length, 32);
+    assert.equal((await client.listSessions()).length, 32);
+    client.close();
+  } finally {
+    await big.close();
+    remove();
+  }
 });

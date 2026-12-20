@@ -11,6 +11,8 @@ import {
   decodePayload,
   encodePayload,
   encodeServerMessage,
+  escapeUnprintable,
+  fingerprint,
   frameHandshake,
   fromBase64,
   initiatorPayloadSchema,
@@ -26,9 +28,8 @@ import {
   type ServerMessage,
   type TransportSession,
 } from '@sotdae/protocol';
-import { WebSocketServer, type RawData, type WebSocket } from 'ws';
+import { WebSocketServer, type RawData, type ServerOptions, type WebSocket } from 'ws';
 import type { DeviceStore, PairedDevice } from './devices.ts';
-import { fingerprint } from './keys.ts';
 import type { Logger } from './log.ts';
 import type { PairingTokens } from './pairing.ts';
 import { SessionError, type Attachment, type SessionManager, type StreamEvent } from './sessions.ts';
@@ -44,14 +45,24 @@ export interface HostServerOptions {
   log: Logger;
   /** Time from TCP accept to a valid `hello`. Default 10 s. */
   handshakeTimeoutMs?: number;
-  /** Connections allowed between accept and `hello`. Default 16. */
+  /**
+   * Unauthenticated connections allowed at once, in total and per remote
+   * address. A connection counts from accept until it is authenticated or its
+   * socket is gone. Defaults 16 and 4.
+   */
   maxPendingConnections?: number;
+  maxPendingPerAddress?: number;
+  /** Time a closed connection may take to finish the closing handshake. Default 2 s. */
+  closeTimeoutMs?: number;
   /** Interval of WebSocket pings that detect dead connections. Default 30 s. */
   heartbeatMs?: number;
 }
 
 /** A client that cannot keep up gets disconnected rather than buffering without bound. */
 const MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
+/** Refused-handshake warnings logged per minute; the rest are counted. */
+const REFUSAL_LOG_LIMIT = 10;
+const REFUSAL_LOG_WINDOW_MS = 60_000;
 
 function toBytes(data: RawData): Uint8Array {
   if (Array.isArray(data)) return Buffer.concat(data);
@@ -70,16 +81,23 @@ class Connection {
   private readonly server: HostServer;
   private readonly socket: WebSocket;
   readonly remote: string;
+  /** Stops counting this connection as unauthenticated. */
+  private readonly authenticated: () => void;
 
-  constructor(server: HostServer, socket: WebSocket, remote: string, timeoutMs: number) {
+  constructor(server: HostServer, socket: WebSocket, remote: string, timeoutMs: number, authenticated: () => void) {
     this.server = server;
     this.socket = socket;
     this.remote = remote;
+    this.authenticated = authenticated;
     this.responder = new IKResponder({ prologue: NOISE_PROLOGUE, staticKey: server.options.hostKey });
     this.timer = setTimeout(() => this.close(CloseCode.handshakeTimeout, 'handshake timeout'), timeoutMs);
     socket.on('message', (data, isBinary) => this.onMessage(toBytes(data), isBinary));
-    socket.on('close', () => this.cleanup());
-    socket.on('error', () => this.cleanup());
+    // 'close' fires once the TCP socket is gone; until then the server keeps counting it.
+    socket.on('close', () => {
+      this.end();
+      server.forget(this);
+    });
+    socket.on('error', () => this.end());
     socket.on('pong', () => {
       this.alive = true;
     });
@@ -89,14 +107,14 @@ class Connection {
     return this.state === 'ready';
   }
 
-  get isPending(): boolean {
-    return this.state === 'handshake' || this.state === 'hello';
+  get isClosed(): boolean {
+    return this.state === 'closed';
   }
 
   close(code: number, reason: string): void {
     if (this.state === 'closed') return;
     this.socket.close(code, reason);
-    this.cleanup();
+    this.end();
   }
 
   ping(): void {
@@ -105,9 +123,10 @@ class Connection {
 
   terminate(): void {
     this.socket.terminate();
-    this.cleanup();
+    this.end();
   }
 
+  /** Sends inside the channel. Never throws: a message that cannot be sent closes this connection only. */
   send(message: ServerMessage): void {
     if (!this.transport || this.state === 'closed') return;
     if (this.socket.bufferedAmount > MAX_BUFFERED_BYTES) {
@@ -115,21 +134,34 @@ class Connection {
       this.close(CloseCode.protocolError, 'client too slow');
       return;
     }
-    this.socket.send(this.transport.encrypt(encodeServerMessage(message)));
+    let frame: Uint8Array;
+    try {
+      frame = this.transport.encrypt(encodeServerMessage(message));
+    } catch (error) {
+      this.server.options.log.error(`could not send ${message.t} to ${this.label()}: ${String(error)}`);
+      this.close(CloseCode.internalError, 'internal error');
+      return;
+    }
+    this.socket.send(frame);
+  }
+
+  /** Tells the device inside the channel that it was revoked, then closes. */
+  revoke(): void {
+    this.send({ t: 'error', code: 'revoked', message: 'This device was revoked on the host.' });
+    this.close(CloseCode.revoked, 'revoked');
   }
 
   label(): string {
-    return this.device ? `${this.device.name} (${this.device.id})` : this.remote;
+    return this.device ? `${escapeUnprintable(this.device.name)} (${this.device.id})` : this.remote;
   }
 
-  private cleanup(): void {
+  private end(): void {
     if (this.state === 'closed') return;
     const wasReady = this.state === 'ready';
     this.state = 'closed';
     clearTimeout(this.timer);
     for (const attachment of this.attachments.values()) attachment.detach();
     this.attachments.clear();
-    this.server.forget(this);
     if (wasReady) this.server.options.log.info(`disconnected ${this.label()}`);
   }
 
@@ -184,7 +216,7 @@ class Connection {
       ({ remoteStaticKey, payload: payloadBytes } = this.responder.readMessage1(unframeHandshake(frame)));
     } catch {
       // Wrong host key, another protocol, or garbage. Say nothing more.
-      options.log.warn(`handshake from ${this.remote} failed: message 1 could not be read`);
+      this.server.refused(`handshake from ${this.remote} failed: message 1 could not be read`);
       return this.close(CloseCode.handshakeFailed, 'handshake failed');
     }
     let payload;
@@ -200,7 +232,7 @@ class Connection {
       const check = options.pairing.consume(payload.token);
       if (check === 'ok') {
         device = options.devices.add(payload.deviceName, remoteStaticKey);
-        options.log.info(`paired ${device.name} (${device.id}) from ${this.remote}`);
+        options.log.info(`paired ${escapeUnprintable(device.name)} (${device.id}) from ${this.remote}`);
         options.pairing.notifyPaired(payload.token, device);
       } else {
         reject = check === 'expired' ? 'pairing_expired' : 'pairing_invalid';
@@ -210,7 +242,7 @@ class Connection {
     }
 
     if (reject) {
-      options.log.warn(`refused ${this.remote} (device ${fingerprint(remoteStaticKey)}): ${reject}`);
+      this.server.refused(`refused ${this.remote} (device ${fingerprint(remoteStaticKey)}): ${reject}`);
       const { message } = this.responder.writeMessage2(encodePayload(responderPayloadSchema, { ok: false, reason: reject }));
       this.socket.send(frameHandshake(message));
       return this.close(CloseCode.notAuthorized, reject);
@@ -237,13 +269,13 @@ class Connection {
       return this.close(CloseCode.unsupportedVersion, 'unsupported version');
     }
     // The device may have been revoked between message 1 and hello.
-    if (!this.device || !options.devices.list().some((d) => d.id === this.device!.id)) {
-      return this.close(CloseCode.revoked, 'revoked');
-    }
+    if (!this.device || !options.devices.list().some((d) => d.id === this.device!.id)) return this.revoke();
     clearTimeout(this.timer);
     this.state = 'ready';
+    this.authenticated();
     options.devices.touch(this.device.id);
-    options.log.info(`connected ${this.label()} from ${this.remote}, ${message.client.name} ${message.client.version}`);
+    const client = `${escapeUnprintable(message.client.name)} ${escapeUnprintable(message.client.version)}`;
+    options.log.info(`connected ${this.label()} from ${this.remote}, ${client}`);
     this.send({
       t: 'welcome',
       version,
@@ -264,6 +296,8 @@ class Connection {
       case 'create': {
         let command: string[];
         let title: string;
+        /** What the log says: never the arguments, which may hold secrets. */
+        let logged: string;
         if (message.preset !== undefined && message.command === undefined) {
           const preset = presets.find((p) => p.id === message.preset);
           if (!preset) {
@@ -271,9 +305,12 @@ class Connection {
           }
           command = preset.command;
           title = preset.label;
+          logged = `preset ${preset.id}`;
         } else if (message.command !== undefined && message.preset === undefined) {
           command = message.command;
-          title = command.join(' ').slice(0, 256);
+          title = command.join(' ');
+          const program = command[0]!.split('/').at(-1)!;
+          logged = `${escapeUnprintable(program)} with ${command.length - 1} argument(s)`;
         } else {
           return this.send({ t: 'error', id: message.id, code: 'bad_request', message: 'Give either preset or command.' });
         }
@@ -284,7 +321,7 @@ class Connection {
           rows: message.rows,
           ...(message.cwd === undefined ? {} : { cwd: message.cwd }),
         });
-        this.server.options.log.info(`${this.label()} started session ${info.id}: ${title}`);
+        this.server.options.log.info(`${this.label()} started session ${info.id}: ${logged}`);
         return this.send({ t: 'created', id: message.id, session: info });
       }
       case 'attach': {
@@ -325,6 +362,10 @@ export class HostServer {
   readonly options: HostServerOptions;
   private wss: WebSocketServer | null = null;
   private readonly connections = new Set<Connection>();
+  /** Sockets not (yet) authenticated, per remote address and in total, until they are gone. */
+  private readonly pendingByAddress = new Map<string, number>();
+  private pendingTotal = 0;
+  private refusals = { windowStart: 0, logged: 0, suppressed: 0 };
   private heartbeat: ReturnType<typeof setInterval> | undefined;
   private readonly unsubscribe: () => void;
 
@@ -336,15 +377,72 @@ export class HostServer {
     });
   }
 
+  /** Counts a socket as unauthenticated until the returned function runs or the socket closes. */
+  private holdPending(address: string, socket: WebSocket): () => void {
+    this.pendingTotal++;
+    this.pendingByAddress.set(address, (this.pendingByAddress.get(address) ?? 0) + 1);
+    let held = true;
+    const release = () => {
+      if (!held) return;
+      held = false;
+      this.pendingTotal--;
+      const left = this.pendingByAddress.get(address)! - 1;
+      if (left === 0) this.pendingByAddress.delete(address);
+      else this.pendingByAddress.set(address, left);
+    };
+    socket.once('close', release);
+    return release;
+  }
+
+  private accept(socket: WebSocket, address: string, remote: string): void {
+    const maxTotal = this.options.maxPendingConnections ?? 16;
+    const maxPerAddress = this.options.maxPendingPerAddress ?? 4;
+    if (this.pendingTotal >= maxTotal || (this.pendingByAddress.get(address) ?? 0) >= maxPerAddress) {
+      // A refused socket still counts until it is gone, so a peer that never
+      // finishes the closing handshake only fills its own quota. Past a hard
+      // bound, drop sockets without a closing handshake.
+      if (this.pendingTotal >= maxTotal * 4) {
+        socket.terminate();
+      } else {
+        this.holdPending(address, socket);
+        socket.close(CloseCode.busy, 'busy');
+      }
+      this.refused(`refused ${remote}: too many unauthenticated connections`);
+      return;
+    }
+    const authenticated = this.holdPending(address, socket);
+    this.connections.add(new Connection(this, socket, remote, this.options.handshakeTimeoutMs ?? 10_000, authenticated));
+  }
+
+  /** Logs a refused or failed handshake, at most REFUSAL_LOG_LIMIT a minute. */
+  refused(message: string): void {
+    const now = Date.now();
+    const r = this.refusals;
+    if (now - r.windowStart >= REFUSAL_LOG_WINDOW_MS) {
+      if (r.suppressed > 0) this.options.log.warn(`${r.suppressed} more refused connection(s) not logged`);
+      this.refusals = { windowStart: now, logged: 0, suppressed: 0 };
+    }
+    if (this.refusals.logged < REFUSAL_LOG_LIMIT) {
+      this.refusals.logged++;
+      this.options.log.warn(message);
+    } else {
+      this.refusals.suppressed++;
+    }
+  }
+
   listen(port: number, host: string): Promise<AddressInfo> {
     return new Promise((resolve, reject) => {
-      const wss = new WebSocketServer({
+      // `closeTimeout` bounds how long a closed socket waits for the peer's
+      // close frame (ws 8.18+; missing from its type definitions).
+      const serverOptions: ServerOptions & { closeTimeout: number } = {
         host,
         port,
         maxPayload: MAX_NOISE_MESSAGE + 1,
         perMessageDeflate: false,
         clientTracking: false,
-      });
+        closeTimeout: this.options.closeTimeoutMs ?? 2000,
+      };
+      const wss = new WebSocketServer(serverOptions);
       this.wss = wss;
       wss.once('error', reject);
       wss.once('listening', () => {
@@ -353,16 +451,12 @@ export class HostServer {
         resolve(wss.address() as AddressInfo);
       });
       wss.on('connection', (socket, request) => {
-        const remote = `${request.socket.remoteAddress ?? '?'}:${request.socket.remotePort ?? '?'}`;
-        const pending = [...this.connections].filter((c) => c.isPending).length;
-        if (pending >= (this.options.maxPendingConnections ?? 16)) {
-          socket.close(CloseCode.busy, 'busy');
-          return;
-        }
-        this.connections.add(new Connection(this, socket, remote, this.options.handshakeTimeoutMs ?? 10_000));
+        const address = request.socket.remoteAddress ?? '?';
+        this.accept(socket, address, `${address}:${request.socket.remotePort ?? '?'}`);
       });
       this.heartbeat = setInterval(() => {
         for (const connection of this.connections) {
+          if (connection.isClosed) continue;
           if (!connection.alive) {
             connection.terminate();
             continue;
@@ -379,8 +473,8 @@ export class HostServer {
   disconnectDevice(deviceId: string): number {
     let count = 0;
     for (const connection of this.connections) {
-      if (connection.device?.id === deviceId) {
-        connection.close(CloseCode.revoked, 'revoked');
+      if (!connection.isClosed && connection.device?.id === deviceId) {
+        connection.revoke();
         count++;
       }
     }
