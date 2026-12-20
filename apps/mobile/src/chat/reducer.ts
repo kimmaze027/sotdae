@@ -40,7 +40,11 @@ export interface ApprovalItem {
   id: string;
   title: string;
   detail: string;
+  /** The host cut `detail`, or something needed to review it; only deny choices are kept. */
+  truncated: boolean;
   choices: ApprovalChoice[];
+  /** Events were missed since it arrived, so it may have been answered meanwhile. */
+  stale: boolean;
   /** Set once the host reports who answered. */
   resolution: { choiceId: string | null; by: 'phone' | 'terminal' | 'agent' } | null;
   /** The choice this phone sent, while the host has not confirmed it. */
@@ -228,7 +232,10 @@ function applyEvent(draft: Draft, seq: number, event: AgentEvent): void {
         id: event.id,
         title: event.title,
         detail: event.detail,
-        choices: event.choices,
+        truncated: event.truncated,
+        // Nobody approves what they could not read in full, whatever the host offers.
+        choices: event.truncated ? event.choices.filter((c) => c.kind === 'deny') : event.choices,
+        stale: false,
         resolution,
         sending: known?.kind === 'approval' ? known.sending : null,
         failure: known?.kind === 'approval' ? known.failure : null,
@@ -274,6 +281,10 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       draft.setPending(() => []);
       break;
     case 'gap':
+      for (const id of draft.pending ?? state.pending) {
+        const known = draft.get(approvalKey(id));
+        if (known?.kind === 'approval' && !known.resolution) draft.put({ ...known, stale: true });
+      }
       draft.put({
         kind: 'notice',
         key: `n:gap:${state.lastSeq}:${state.items.length}`,
