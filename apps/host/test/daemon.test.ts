@@ -174,7 +174,7 @@ test('an agent waiting for approval is pushed to a paired phone that is not conn
     const host = agent.hosts.at(-1)!;
 
     // Connected: the phone sees the event live, so nothing is pushed.
-    host.emit({ type: 'approval', id: 'a1', title: 'Run it?', detail: 'make', choices: [] });
+    host.emit({ type: 'approval', id: 'a1', title: 'Run it?', detail: 'make', truncated: false, choices: [] });
     await sleep(100);
     assert.equal(sent.length, 0);
 
