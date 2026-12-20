@@ -48,6 +48,13 @@
       ],
       "expo-secure-store",
       [
+        "expo-notifications",
+        {
+          "icon": "./assets/android-icon-monochrome.png",
+          "color": "#E9B43A"
+        }
+      ],
+      [
         "expo-camera",
         {
           "cameraPermission": "Sotdae uses the camera to scan the pairing code shown by sotdae-host.",

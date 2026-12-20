@@ -17,6 +17,7 @@ import {
   type SocketLike,
 } from '@sotdae/protocol';
 import { conflictingHost, isFatal, moreSpecific, verifiedHostId } from './hostPolicy';
+import { pushNotifications } from './notifications';
 import { getDeviceKey, loadHosts, removeHost, saveHost, type StoredHost } from './storage';
 
 const APP_VERSION: string = Constants.expoConfig?.version ?? '0.0.0';
@@ -205,6 +206,7 @@ export class HostConnection {
       this.onHostChanged(this.host);
     }
     this.setState({ status: 'connected', client, address, rttMs: null });
+    pushNotifications.connected(this.host.id, client);
 
     client.onEvent((event) => {
       if (event.t === 'sessions') this.setSessions(event.sessions);
@@ -258,6 +260,10 @@ export class HostConnection {
 
   private setSessions(sessions: SessionInfo[]): void {
     this.sessions = [...sessions].sort((a, b) => b.createdAt - a.createdAt);
+    pushNotifications.sessionsChanged(
+      this.host.id,
+      sessions.map((s) => s.id),
+    );
     for (const listener of this.sessionListeners) listener();
   }
 }
@@ -350,8 +356,12 @@ class HostRegistry {
     return host;
   }
 
-  /** Forgets a host on this phone. The host keeps the device until revoked there. */
+  /**
+   * Forgets a host on this phone. The host keeps the device until revoked
+   * there, but stops pushing to it if it is connected now.
+   */
   async forget(hostId: string): Promise<void> {
+    await pushNotifications.forgetHost(hostId);
     await removeHost(hostId);
     this.connections.get(hostId)?.pause();
     this.connections.delete(hostId);
