@@ -2,7 +2,9 @@
 // the real, unmodified Codex CLI, whose model is a local stand-in that replies
 // from a fixed script. Codex reaches it through its documented custom model
 // provider setting (`model_providers` in config.toml), in a CODEX_HOME of its
-// own, so the user's Codex login and settings are never read.
+// own, so the user's Codex login and settings are never read. The host gets
+// only an allow-listed environment (no vendor keys or tokens) and offers only
+// Codex and a shell.
 //
 //   node apps/host/demo/codex-demo.ts [--dir /tmp/sotdae-demo] [--name demo-mac]
 //                                     [--port 7311] [--model-port 18080]
@@ -26,6 +28,7 @@ const { values } = parseArgs({
   },
 });
 const modelPort = Number(values['model-port']);
+if (!Number.isInteger(modelPort) || modelPort < 1 || modelPort > 65535) throw new Error('--model-port must be 1-65535');
 
 // One step per model request of the first turn, chosen by how many tool calls
 // the turn has made so far.
@@ -64,12 +67,12 @@ sandbox_mode = "workspace-write"
 
 [model_providers.sotdae-demo]
 name = "Sotdae demo script"
-base_url = "http://127.0.0.1:${modelPort}/v1"
+base_url = ${JSON.stringify(`http://127.0.0.1:${modelPort}/v1`)}
 env_key = "SOTDAE_DEMO_KEY"
 request_max_retries = 0
 stream_max_retries = 0
 
-[projects."${project}"]
+[projects.${JSON.stringify(project)}]
 trust_level = "trusted"
 `,
 );
@@ -139,11 +142,18 @@ model.listen(modelPort, '127.0.0.1');
 // --- The host, with the demo project as its home directory. ---
 const cli = new URL('../bin/sotdae-host.js', import.meta.url).pathname;
 const state = join(dir, 'state');
-const host = spawn(process.execPath, [cli, 'start', '--state-dir', state, '--name', values.name, '--port', values.port], {
-  stdio: 'inherit',
-  env: { ...process.env, HOME: project, CODEX_HOME: codexHome, SOTDAE_DEMO_KEY: 'demo' },
-});
+// Only what a terminal and Codex need: no API keys, tokens, or other settings
+// of the user's own shell reach the demo host or its sessions.
+const KEPT_ENV = /^(PATH|TERM|COLORTERM|LANG|LC_[A-Z]+|TZ|TMPDIR|USER|LOGNAME|SHELL)$/;
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => KEPT_ENV.test(key)));
+const host = spawn(
+  process.execPath,
+  [cli, 'start', '--state-dir', state, '--name', values.name, '--port', values.port, '--presets', 'codex,shell'],
+  { stdio: 'inherit', env: { ...env, HOME: project, CODEX_HOME: codexHome, SOTDAE_DEMO_KEY: 'demo' } },
+);
 console.log(`Demo project: ${project}
+The demo host listens on all interfaces, like a real one, and a paired phone
+can run commands in its shell sessions as you.
 Pair a phone from another terminal:
   node ${cli} pair --state-dir ${state}
 Then start a Codex session and send any prompt.`);
