@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- Small-size version of assets/logo.svg: same shapes, thicker pole, no wing line or base. -->
+  <rect width="32" height="32" rx="7" fill="#1F2A44"/>
+  <g transform="translate(0.6 1.4) scale(0.0625)">
+    <rect x="228" y="206" width="56" height="262" rx="20" fill="#9A5B2B"/>
+    <path d="M112 150 L196 182 L184 214 Z" fill="#B0702F"/>
+    <path d="M176 196 C196 160 280 150 322 172 C348 186 344 216 308 226 C262 238 204 232 176 196 Z" fill="#D9984F"/>
+    <path d="M296 186 C302 152 312 128 324 112 L356 122 C342 138 332 162 330 192 Z" fill="#D9984F"/>
+    <circle cx="342" cy="104" r="30" fill="#D9984F"/>
+    <path d="M364 90 L418 106 L364 122 Z" fill="#E9B43A"/>
+  </g>
+</svg>

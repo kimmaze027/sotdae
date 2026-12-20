@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">Sotdae logo: a wooden pole topped with a bird</title>
+  <!-- Pole -->
+  <rect x="238" y="206" width="36" height="262" rx="14" fill="#9A5B2B"/>
+  <rect x="238" y="206" width="12" height="262" rx="6" fill="#B87437"/>
+  <!-- Base -->
+  <ellipse cx="256" cy="470" rx="78" ry="14" fill="#6B3E1E"/>
+  <!-- Bird: tail, body, neck, head, beak, eye -->
+  <path d="M112 150 L196 182 L184 214 Z" fill="#B0702F"/>
+  <path d="M176 196 C196 160 280 150 322 172 C348 186 344 216 308 226 C262 238 204 232 176 196 Z" fill="#D9984F"/>
+  <path d="M206 204 C232 222 274 224 312 210" fill="none" stroke="#B0702F" stroke-width="10" stroke-linecap="round"/>
+  <path d="M296 186 C302 152 312 128 324 112 L356 122 C342 138 332 162 330 192 Z" fill="#D9984F"/>
+  <circle cx="342" cy="104" r="28" fill="#D9984F"/>
+  <path d="M364 92 L414 106 L364 120 Z" fill="#E9B43A"/>
+  <circle cx="347" cy="98" r="6" fill="#2A1A0E"/>
+</svg>
