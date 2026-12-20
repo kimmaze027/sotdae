@@ -77,6 +77,18 @@ when the package is gone.
 | --- | --- | --- |
 | `lightningcss` and its `lightningcss-<platform>` binaries | MPL-2.0 | Required by Expo's Metro configuration (`expo` → `@expo/cli` → `@expo/metro-config`). Runs at build time only, unmodified, and is not part of the app bundle. MPL-2.0 is file-level copyleft, which allows this use. |
 
+## Dependency review overrides
+
+GitHub's dependency review reads licenses from its own scanner, not from
+`package.json`. For a few packages the scanner reports an extra license that
+the package's own metadata and license file do not declare, such as a
+public-domain dedication or a Unicode data notice next to MIT.
+`dependencyReviewOverrides` in `license-policy.json` lists those packages with
+the declared license, the detected expression, and why the extra detection is
+harmless. They are excluded from the dependency review license check only;
+`pnpm license:check` still checks their declared license. Adding an entry
+follows the same pull request approval as an exception.
+
 ## Third-party code in the repository
 
 Code, assets, or text copied into this repository (rather than installed as a

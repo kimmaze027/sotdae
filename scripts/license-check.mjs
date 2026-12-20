@@ -10,7 +10,7 @@ import { classifyLicense, listInstalledLicenses, loadPolicy } from './lib/licens
 const policy = loadPolicy();
 
 if (process.argv.includes('--dependency-review')) {
-  const exempt = [...policy.nonCodeOnly, ...policy.exceptions]
+  const exempt = [...policy.nonCodeOnly, ...policy.exceptions, ...policy.dependencyReviewOverrides]
     .flatMap((entry) => entry.packages)
     .map((name) => `pkg:npm/${name}`);
   console.log(`allow-licenses=${policy.allowed.join(', ')}`);
