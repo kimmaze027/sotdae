@@ -2,10 +2,10 @@
 // cards, and notices. Each is memoized on its item, which the reducer replaces
 // only when it changes, so a streaming message re-renders alone.
 import { memo, useState } from 'react';
-import { ActivityIndicator, Platform, Pressable, ScrollView, Text, View, type TextStyle } from 'react-native';
-import type { AgentKind, ApprovalChoice, DiffEvent } from '@sotdae/protocol';
+import { ActivityIndicator, Alert, Platform, Pressable, ScrollView, Text, View, type TextStyle } from 'react-native';
+import { escapeUnprintable, revealUnprintable, type AgentKind, type ApprovalChoice, type DiffEvent } from '@sotdae/protocol';
 import { colors, common } from '../ui';
-import { segments } from './markdown.ts';
+import { inlineCode, segments } from './markdown.ts';
 import type { ApprovalItem, MessageItem, NoticeItem, ToolItem } from './reducer.ts';
 
 export const mono: TextStyle = { fontFamily: Platform.select({ ios: 'Menlo', default: 'monospace' }), fontSize: 13 };
@@ -45,7 +45,15 @@ export const MessageRow = memo(function MessageRow({ item }: { item: MessageItem
           </ScrollView>
         ) : (
           <Text key={i} style={[common.body, { lineHeight: 21 }]} selectable>
-            {segment.text}
+            {inlineCode(segment.text).map((span, j) =>
+              span.code ? (
+                <Text key={j} style={[mono, { backgroundColor: colors.surface }]}>
+                  {span.text}
+                </Text>
+              ) : (
+                span.text
+              ),
+            )}
           </Text>
         ),
       )}
@@ -161,6 +169,32 @@ const RESOLVED_BY: Record<'phone' | 'terminal' | 'agent', string> = {
   agent: 'by the agent',
 };
 
+/**
+ * Text a person must read exactly: control, format, and separator characters
+ * (which could reorder, hide, or rewrite what is shown) appear as visible
+ * codes such as [U+202E] instead of taking effect.
+ */
+export function ExactText(props: { text: string; style: TextStyle | TextStyle[]; numberOfLines?: number; selectable?: boolean }) {
+  return (
+    <Text style={props.style} numberOfLines={props.numberOfLines} selectable={props.selectable}>
+      {revealUnprintable(props.text).map((piece, i) =>
+        piece.code ? (
+          <Text key={i} style={{ color: colors.bad, backgroundColor: colors.background }}>
+            [{piece.code}]
+          </Text>
+        ) : (
+          piece.text
+        ),
+      )}
+    </Text>
+  );
+}
+
+/** A choice that changes permissions beyond this request: the host says how in `scope`. */
+function persistent(choice: ApprovalChoice): boolean {
+  return choice.scope !== undefined;
+}
+
 export const ApprovalCard = memo(function ApprovalCard(props: {
   item: ApprovalItem;
   onAnswer: (approvalId: string, choiceId: string) => void;
@@ -170,7 +204,18 @@ export const ApprovalCard = memo(function ApprovalCard(props: {
   const [open, setOpen] = useState(false);
   const resolved = item.resolution;
   const longDetail = item.detail.split('\n').length > 8 || item.detail.length > 600;
+  // A long request is answered only after it was read in full.
+  const unread = longDetail && !open;
   const chosen = resolved?.choiceId ? item.choices.find((c) => c.id === resolved.choiceId) : undefined;
+  const main = item.choices.filter((c) => !persistent(c));
+  const lasting = item.choices.filter(persistent);
+  const answer = (choice: ApprovalChoice) => {
+    if (!choice.scope) return props.onAnswer(item.id, choice.id);
+    Alert.alert(choice.label, `${escapeUnprintable(choice.scope)}\n\nThis lasts beyond this request.`, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: choice.label, onPress: () => props.onAnswer(item.id, choice.id) },
+    ]);
+  };
   return (
     <View
       style={{
@@ -183,35 +228,61 @@ export const ApprovalCard = memo(function ApprovalCard(props: {
       }}
       accessibilityLabel={resolved ? undefined : `Approval needed: ${item.title}`}
     >
-      <Text style={[common.body, { fontWeight: '600' }]}>{item.title}</Text>
+      <ExactText text={item.title} style={[common.body, { fontWeight: '600' }]} />
       {item.detail ? (
         <Pressable onPress={() => longDetail && setOpen(!open)} disabled={!longDetail} accessibilityRole={longDetail ? 'button' : undefined}>
-          <Text style={[mono, { color: colors.text }]} numberOfLines={longDetail && !open ? 8 : undefined} selectable={!longDetail || open}>
-            {item.detail}
-          </Text>
+          <ExactText
+            text={item.detail}
+            style={[mono, { color: colors.text }]}
+            numberOfLines={unread ? 8 : undefined}
+            selectable={!unread}
+          />
           {longDetail ? <Text style={[common.muted, { marginTop: 4 }]}>{open ? 'Show less' : 'Show all'}</Text> : null}
         </Pressable>
       ) : null}
+      {item.truncated && !resolved ? (
+        <Text style={common.error}>
+          Too long to show here in full, so it cannot be approved on the phone. Review it in the terminal.
+        </Text>
+      ) : null}
+      {item.stale && !resolved ? <Text style={common.muted}>Events were missed; this may already be answered.</Text> : null}
       {resolved ? (
         <Text style={common.muted}>
           {resolved.by === 'agent' && !chosen ? 'No longer waiting for an answer.' : `${chosen ? `“${chosen.label}”` : 'Answered'} ${RESOLVED_BY[resolved.by]}.`}
         </Text>
-      ) : item.choices.length === 0 ? (
-        <Pressable style={common.secondaryButton} onPress={props.onTerminal} accessibilityRole="button">
-          <Text style={common.secondaryButtonText}>Answer in the terminal</Text>
-        </Pressable>
       ) : (
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-          {item.choices.map((choice) => (
-            <ChoiceButton
+        <>
+          {main.length > 0 ? (
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+              {main.map((choice) => (
+                <ChoiceButton
+                  key={choice.id}
+                  choice={choice}
+                  sending={item.sending === choice.id}
+                  disabled={item.sending !== null || (unread && choice.kind !== 'deny')}
+                  onPress={() => answer(choice)}
+                />
+              ))}
+            </View>
+          ) : null}
+          {lasting.map((choice) => (
+            <LastingChoice
               key={choice.id}
               choice={choice}
               sending={item.sending === choice.id}
-              disabled={item.sending !== null}
-              onPress={() => props.onAnswer(item.id, choice.id)}
+              disabled={item.sending !== null || unread}
+              onPress={() => answer(choice)}
             />
           ))}
-        </View>
+          {unread && item.choices.some((c) => c.kind !== 'deny') ? (
+            <Text style={common.muted}>Open the whole request to approve it.</Text>
+          ) : null}
+          {item.choices.every((c) => c.kind === 'deny') ? (
+            <Pressable style={common.secondaryButton} onPress={props.onTerminal} accessibilityRole="button">
+              <Text style={common.secondaryButtonText}>Answer in the terminal</Text>
+            </Pressable>
+          ) : null}
+        </>
       )}
       {item.failure && !resolved ? <Text style={common.error}>Not sent: {item.failure}</Text> : null}
     </View>
@@ -250,6 +321,32 @@ function ChoiceButton(props: { choice: ApprovalChoice; sending: boolean; disable
           {choice.label}
         </Text>
       )}
+    </Pressable>
+  );
+}
+
+/** A choice that lasts beyond this request: plain, with what it changes, and confirmed before it is sent. */
+function LastingChoice(props: { choice: ApprovalChoice; sending: boolean; disabled: boolean; onPress: () => void }) {
+  const { choice } = props;
+  return (
+    <Pressable
+      onPress={props.onPress}
+      disabled={props.disabled}
+      accessibilityRole="button"
+      accessibilityHint={choice.scope}
+      accessibilityState={{ disabled: props.disabled, busy: props.sending }}
+      style={({ pressed }) => ({
+        paddingVertical: 6,
+        gap: 2,
+        opacity: props.disabled && !props.sending ? 0.5 : pressed ? 0.6 : 1,
+      })}
+    >
+      {props.sending ? (
+        <ActivityIndicator size="small" color={colors.text} style={{ alignSelf: 'flex-start' }} />
+      ) : (
+        <Text style={{ fontSize: 14, color: colors.accent, textDecorationLine: 'underline' }}>{choice.label}…</Text>
+      )}
+      <ExactText text={choice.scope ?? ''} style={[common.muted, { fontSize: 12 }]} />
     </Pressable>
   );
 }
