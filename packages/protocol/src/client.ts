@@ -1,0 +1,434 @@
+// Client side of the Sotdae protocol: opens a WebSocket, runs the Noise IK
+// handshake as initiator, negotiates the protocol version, and exposes typed
+// requests and events. Platform neutral: the caller supplies the WebSocket
+// (React Native's global WebSocket on the phone, Node's in tests).
+import { toBase64, toBase64Url } from './bytes.ts';
+import {
+  CloseCode,
+  NOISE_PROLOGUE,
+  decodePayload,
+  encodePayload,
+  frameHandshake,
+  initiatorPayloadSchema,
+  responderPayloadSchema,
+  unframeHandshake,
+  type InitiatorPayload,
+  type RejectReason,
+} from './handshake.ts';
+import {
+  MAX_DATA_BYTES,
+  ProtocolError,
+  SUPPORTED_PROTOCOL_VERSIONS,
+  decodeServerMessage,
+  encodeClientMessage,
+  type ClientMessage,
+  type ErrorCode,
+  type ExitMessage,
+  type OutputMessage,
+  type ServerMessage,
+  type SessionInfo,
+  type Welcome,
+} from './messages.ts';
+import { IKInitiator, NoiseError, type KeyPair, type TransportSession } from './noise.ts';
+
+/** The subset of the WHATWG WebSocket API the client uses. */
+export interface SocketLike {
+  binaryType: string;
+  onopen: ((event: unknown) => void) | null;
+  onmessage: ((event: { data: unknown }) => void) | null;
+  onclose: ((event: { code: number; reason: string }) => void) | null;
+  onerror: ((event: unknown) => void) | null;
+  send(data: Uint8Array): void;
+  close(code?: number, reason?: string): void;
+}
+
+export type ConnectFailure =
+  /** Could not reach the host, or the connection dropped during setup. */
+  | 'network'
+  | 'timeout'
+  /** The host could not read our handshake: the stored host key is wrong. */
+  | 'handshake_failed'
+  /** The peer did not prove it holds the host key we paired with. */
+  | 'host_auth_failed'
+  /** The host refused this device (not paired, revoked, or a bad pairing code). */
+  | 'rejected'
+  | 'unsupported_version'
+  | 'protocol';
+
+export class ConnectError extends Error {
+  override name = 'ConnectError';
+  readonly failure: ConnectFailure;
+  readonly rejectReason: RejectReason | undefined;
+
+  constructor(failure: ConnectFailure, message: string, rejectReason?: RejectReason) {
+    super(message);
+    this.failure = failure;
+    this.rejectReason = rejectReason;
+  }
+}
+
+export class RequestError extends Error {
+  override name = 'RequestError';
+  readonly code: ErrorCode | 'timeout' | 'closed';
+
+  constructor(code: ErrorCode | 'timeout' | 'closed', message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export interface ConnectOptions {
+  url: string;
+  createSocket: (url: string) => SocketLike;
+  hostPublicKey: Uint8Array;
+  deviceKey: KeyPair;
+  deviceName: string;
+  client: { name: string; version: string };
+  /** Present only for the first connection, which pairs this device. */
+  pairingToken?: Uint8Array;
+  /** Time allowed for open + handshake + hello. Default 10 s. */
+  timeoutMs?: number;
+  /** Time allowed for each request. Default 15 s. */
+  requestTimeoutMs?: number;
+}
+
+export interface CloseInfo {
+  code: number;
+  reason: string;
+  /** Set when the client closed the connection because of a local error. */
+  error?: Error;
+}
+
+export type ClientEvent =
+  | OutputMessage
+  | ExitMessage
+  | { t: 'sessions'; sessions: SessionInfo[] };
+
+type ReplyType = Exclude<ServerMessage['t'], 'welcome' | 'output' | 'exit' | 'error'>;
+type ReplyOf<T extends ReplyType> = Extract<ServerMessage, { t: T }>;
+type RequestMessage = Extract<ClientMessage, { id: number }>;
+
+interface Pending {
+  expect: ReplyType;
+  resolve: (message: ServerMessage) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+function toBytes(data: unknown): Uint8Array | null {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return null;
+}
+
+function closeFailure(code: number): ConnectError {
+  switch (code) {
+    case CloseCode.handshakeFailed:
+      return new ConnectError('handshake_failed', 'The host could not read the handshake. The pairing may be out of date.');
+    case CloseCode.unsupportedVersion:
+      return new ConnectError('unsupported_version', 'The host speaks an incompatible protocol version.');
+    case CloseCode.handshakeTimeout:
+      return new ConnectError('timeout', 'The host timed out the handshake.');
+    case CloseCode.busy:
+      return new ConnectError('network', 'The host is busy. Try again.');
+    case CloseCode.notAuthorized:
+    case CloseCode.revoked:
+      return new ConnectError('rejected', 'The host refused this device.');
+    default:
+      return new ConnectError('network', `Connection closed (code ${code}).`);
+  }
+}
+
+export class SotdaeClient {
+  readonly welcome: Welcome;
+  readonly host: { name: string; id: string };
+  private readonly socket: SocketLike;
+  private readonly transport: TransportSession;
+  private readonly requestTimeoutMs: number;
+  private readonly pending = new Map<number, Pending>();
+  private readonly eventListeners = new Set<(event: ClientEvent) => void>();
+  private readonly closeListeners = new Set<(info: CloseInfo) => void>();
+  private nextId = 1;
+  private closed: CloseInfo | null = null;
+
+  private constructor(
+    socket: SocketLike,
+    transport: TransportSession,
+    welcome: Welcome,
+    host: { name: string; id: string },
+    requestTimeoutMs: number,
+  ) {
+    this.socket = socket;
+    this.transport = transport;
+    this.welcome = welcome;
+    this.host = host;
+    this.requestTimeoutMs = requestTimeoutMs;
+    socket.onmessage = (event) => this.onFrame(event.data);
+    socket.onclose = (event) => this.finish({ code: event.code, reason: event.reason });
+    socket.onerror = () => {};
+  }
+
+  /** Opens a connection and completes the handshake; rejects with ConnectError. */
+  static connect(options: ConnectOptions): Promise<SotdaeClient> {
+    return new Promise<SotdaeClient>((resolve, reject) => {
+      let settled = false;
+      let socket: SocketLike;
+      let transport: TransportSession | null = null;
+      let host: { name: string; id: string } | null = null;
+      const initiator = new IKInitiator({
+        prologue: NOISE_PROLOGUE,
+        staticKey: options.deviceKey,
+        remoteStaticKey: options.hostPublicKey,
+      });
+
+      const fail = (error: ConnectError, closeCode: number = CloseCode.normal) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
+        try {
+          socket.close(closeCode);
+        } catch {
+          // Already closed.
+        }
+        reject(error);
+      };
+
+      const timer = setTimeout(
+        () => fail(new ConnectError('timeout', 'The host did not answer in time.')),
+        options.timeoutMs ?? 10_000,
+      );
+
+      try {
+        socket = options.createSocket(options.url);
+      } catch (error) {
+        clearTimeout(timer);
+        reject(new ConnectError('network', `Cannot open ${options.url}: ${String(error)}`));
+        return;
+      }
+      socket.binaryType = 'arraybuffer';
+
+      socket.onopen = () => {
+        const payload: InitiatorPayload = options.pairingToken
+          ? { kind: 'pair', deviceName: options.deviceName, token: toBase64Url(options.pairingToken) }
+          : { kind: 'connect', deviceName: options.deviceName };
+        socket.send(frameHandshake(initiator.writeMessage1(encodePayload(initiatorPayloadSchema, payload))));
+      };
+
+      socket.onmessage = (event) => {
+        const bytes = toBytes(event.data);
+        if (!bytes) return fail(new ConnectError('protocol', 'Unexpected text frame.'), CloseCode.protocolError);
+        try {
+          if (!transport) {
+            const result = initiator.readMessage2(unframeHandshake(bytes));
+            const answer = decodePayload(responderPayloadSchema, result.payload);
+            if (!answer.ok) {
+              return fail(new ConnectError('rejected', rejectMessage(answer.reason), answer.reason));
+            }
+            transport = result.session;
+            host = answer.host;
+            const hello: ClientMessage = {
+              t: 'hello',
+              versions: [...SUPPORTED_PROTOCOL_VERSIONS],
+              client: options.client,
+            };
+            socket.send(transport.encrypt(encodeClientMessage(hello)));
+            return;
+          }
+          const message = decodeServerMessage(transport.decrypt(bytes));
+          if (message.t === 'welcome' && host) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(new SotdaeClient(socket, transport, message, host, options.requestTimeoutMs ?? 15_000));
+          } else if (message.t === 'error' && message.code === 'unsupported_version') {
+            fail(new ConnectError('unsupported_version', message.message));
+          } else {
+            fail(new ConnectError('protocol', `Unexpected ${message.t} before welcome.`), CloseCode.protocolError);
+          }
+        } catch (error) {
+          if (error instanceof NoiseError && !transport) {
+            fail(new ConnectError('host_auth_failed', 'The host did not prove its identity. It may not be the host you paired with.'));
+          } else {
+            fail(new ConnectError('protocol', String(error instanceof Error ? error.message : error)), CloseCode.protocolError);
+          }
+        }
+      };
+
+      socket.onerror = () => {};
+      socket.onclose = (event) => fail(closeFailure(event.code));
+    });
+  }
+
+  get isClosed(): boolean {
+    return this.closed !== null;
+  }
+
+  onEvent(listener: (event: ClientEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => this.eventListeners.delete(listener);
+  }
+
+  /** Called once when the connection ends, for any reason. */
+  onClose(listener: (info: CloseInfo) => void): () => void {
+    if (this.closed) {
+      listener(this.closed);
+      return () => {};
+    }
+    this.closeListeners.add(listener);
+    return () => this.closeListeners.delete(listener);
+  }
+
+  async listSessions(): Promise<SessionInfo[]> {
+    return (await this.request({ t: 'list', id: 0 }, 'sessions')).sessions;
+  }
+
+  async createSession(options: {
+    preset?: string;
+    command?: string[];
+    cwd?: string;
+    cols: number;
+    rows: number;
+  }): Promise<SessionInfo> {
+    return (await this.request({ t: 'create', id: 0, ...options }, 'created')).session;
+  }
+
+  /** Starts streaming a session; buffered output from `fromSeq` is replayed. */
+  attach(sessionId: string, fromSeq?: number): Promise<ReplyOf<'attached'>> {
+    return this.request(
+      fromSeq === undefined ? { t: 'attach', id: 0, sessionId } : { t: 'attach', id: 0, sessionId, fromSeq },
+      'attached',
+    );
+  }
+
+  async detach(sessionId: string): Promise<void> {
+    await this.request({ t: 'detach', id: 0, sessionId }, 'detached');
+  }
+
+  async kill(sessionId: string): Promise<void> {
+    await this.request({ t: 'kill', id: 0, sessionId }, 'killed');
+  }
+
+  /** Round-trip time in milliseconds. */
+  async ping(): Promise<number> {
+    const start = Date.now();
+    await this.request({ t: 'ping', id: 0 }, 'pong');
+    return Date.now() - start;
+  }
+
+  sendInput(sessionId: string, data: Uint8Array): void {
+    for (let offset = 0; offset < data.length; offset += MAX_DATA_BYTES) {
+      this.send({ t: 'input', sessionId, data: toBase64(data.subarray(offset, offset + MAX_DATA_BYTES)) });
+    }
+  }
+
+  resize(sessionId: string, cols: number, rows: number): void {
+    this.send({ t: 'resize', sessionId, cols, rows });
+  }
+
+  close(): void {
+    try {
+      this.socket.close(CloseCode.normal);
+    } catch {
+      // Already closed.
+    }
+    this.finish({ code: CloseCode.normal, reason: 'closed by client' });
+  }
+
+  private send(message: ClientMessage): void {
+    if (this.closed) throw new RequestError('closed', 'The connection is closed.');
+    this.socket.send(this.transport.encrypt(encodeClientMessage(message)));
+  }
+
+  private request<T extends ReplyType>(
+    message: RequestMessage,
+    expect: T,
+  ): Promise<ReplyOf<T>> {
+    return new Promise<ReplyOf<T>>((resolve, reject) => {
+      if (this.closed) return reject(new RequestError('closed', 'The connection is closed.'));
+      const id = this.nextId++;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new RequestError('timeout', `The host did not answer ${message.t} in time.`));
+      }, this.requestTimeoutMs);
+      this.pending.set(id, {
+        expect,
+        resolve: resolve as (message: ServerMessage) => void,
+        reject,
+        timer,
+      });
+      try {
+        this.send({ ...message, id });
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  private onFrame(data: unknown): void {
+    if (this.closed) return;
+    const bytes = toBytes(data);
+    let message: ServerMessage;
+    try {
+      if (!bytes) throw new ProtocolError('unexpected text frame');
+      message = decodeServerMessage(this.transport.decrypt(bytes));
+    } catch (error) {
+      // Any undecryptable or invalid frame ends the connection: the stream is
+      // either corrupted or tampered with, and its order can't be trusted.
+      try {
+        this.socket.close(CloseCode.protocolError);
+      } catch {
+        // Already closed.
+      }
+      this.finish({
+        code: CloseCode.protocolError,
+        reason: 'invalid frame',
+        error: error instanceof Error ? error : new Error(String(error)),
+      });
+      return;
+    }
+
+    if (message.t === 'output' || message.t === 'exit') return this.emit(message);
+    if (message.t === 'sessions' && message.id === undefined) {
+      return this.emit({ t: 'sessions', sessions: message.sessions });
+    }
+    if ('id' in message && message.id !== undefined) {
+      const pending = this.pending.get(message.id);
+      if (!pending) return;
+      this.pending.delete(message.id);
+      clearTimeout(pending.timer);
+      if (message.t === 'error') pending.reject(new RequestError(message.code, message.message));
+      else if (message.t === pending.expect) pending.resolve(message);
+      else pending.reject(new RequestError('internal', `Expected ${pending.expect}, got ${message.t}.`));
+    }
+  }
+
+  private emit(event: ClientEvent): void {
+    for (const listener of this.eventListeners) listener(event);
+  }
+
+  private finish(info: CloseInfo): void {
+    if (this.closed) return;
+    this.closed = info;
+    this.socket.onmessage = this.socket.onclose = null;
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new RequestError('closed', 'The connection closed.'));
+    }
+    this.pending.clear();
+    for (const listener of this.closeListeners) listener(info);
+    this.closeListeners.clear();
+  }
+}
+
+export function rejectMessage(reason: RejectReason): string {
+  switch (reason) {
+    case 'unknown_device':
+      return 'This device is not paired with the host, or it was revoked. Pair it again.';
+    case 'pairing_expired':
+      return 'The pairing code expired. Run `sotdae-host pair` for a new one.';
+    case 'pairing_invalid':
+      return 'The pairing code is not valid or was already used. Run `sotdae-host pair` for a new one.';
+  }
+}

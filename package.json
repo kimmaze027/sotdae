@@ -10,6 +10,7 @@
   "scripts": {
     "typecheck": "pnpm -r --if-present run typecheck",
     "lint": "pnpm -r --if-present run lint",
+    "test": "pnpm -r --if-present run test",
     "license:check": "node scripts/license-check.mjs",
     "license:notices": "node scripts/license-notices.mjs",
     "license:notices:check": "node scripts/license-notices.mjs --check",
