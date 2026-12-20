@@ -1,0 +1,55 @@
+{
+  "$comment": "Dependency license policy. Read docs/licensing.md before editing. Every change to this file needs owner approval in a pull request.",
+  "allowed": [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "CC0-1.0",
+    "Unlicense",
+    "Zlib",
+    "BlueOak-1.0.0",
+    "Python-2.0"
+  ],
+  "nonCodeOnly": [
+    {
+      "license": "CC-BY-4.0",
+      "packages": ["caniuse-lite"],
+      "reason": "Browser support data tables, not code."
+    }
+  ],
+  "denied": [
+    "GPL-*",
+    "LGPL-*",
+    "AGPL-*",
+    "SSPL-*",
+    "BUSL-*",
+    "EUPL-*",
+    "MPL-*",
+    "CC-BY-NC-*",
+    "CC-BY-ND-*"
+  ],
+  "exceptions": [
+    {
+      "license": "MPL-2.0",
+      "packages": [
+        "lightningcss",
+        "lightningcss-android-arm64",
+        "lightningcss-darwin-arm64",
+        "lightningcss-darwin-x64",
+        "lightningcss-freebsd-x64",
+        "lightningcss-linux-arm-gnueabihf",
+        "lightningcss-linux-arm64-gnu",
+        "lightningcss-linux-arm64-musl",
+        "lightningcss-linux-x64-gnu",
+        "lightningcss-linux-x64-musl",
+        "lightningcss-win32-arm64-msvc",
+        "lightningcss-win32-x64-msvc"
+      ],
+      "reason": "CSS transformer required by Expo's Metro bundler config (expo -> @expo/cli -> @expo/metro-config). It runs only at build time on the developer or CI machine, is used unmodified, and is not part of the app bundle. MPL-2.0 is file-level copyleft and allows this use.",
+      "requestedIn": "https://github.com/kimmaze027/sotdae/pull/1"
+    }
+  ]
+}
