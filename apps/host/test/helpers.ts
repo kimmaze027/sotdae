@@ -7,6 +7,7 @@ import { Approvals } from '../src/agents/approvals.ts';
 import { DeviceStore } from '../src/devices.ts';
 import { silentLogger } from '../src/log.ts';
 import { PairingTokens } from '../src/pairing.ts';
+import type { PushStore } from '../src/push.ts';
 import { HostServer, type HostServerOptions } from '../src/server.ts';
 import { SessionManager } from '../src/sessions.ts';
 import { ensureStateDir, paths } from '../src/state.ts';
@@ -75,7 +76,9 @@ export class FakeAdapter implements AgentAdapter {
   }
 }
 
-export async function startTestHost(options: { now?: () => number; server?: ServerLimits; agent?: AgentAdapter } = {}): Promise<TestHost> {
+export async function startTestHost(
+  options: { now?: () => number; server?: ServerLimits; agent?: AgentAdapter; push?: (stateDir: string) => PushStore } = {},
+): Promise<TestHost> {
   const { dir, remove } = tempDir();
   ensureStateDir(dir);
   const hostKey = generateKeyPair();
@@ -100,6 +103,7 @@ export async function startTestHost(options: { now?: () => number; server?: Serv
     ],
     log: silentLogger,
     handshakeTimeoutMs: 2000,
+    ...(options.push ? { push: options.push(dir) } : {}),
     ...options.server,
   });
   const address = await server.listen(0, '127.0.0.1');

@@ -4,6 +4,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import type { SessionInfo } from '@sotdae/protocol';
 import { AGENT_LABELS } from '../chat/ChatItems';
 import { hosts } from '../connection';
+import { NotifyButton } from './NotifyButton';
 import { colors, common, describeConnection, useConnectionState, useHosts, useNow, useSessions } from '../ui';
 
 /** Sessions start at this size and resize as soon as the terminal view opens. */
@@ -48,6 +49,7 @@ export function SessionsScreen(props: {
         <Text style={common.title} numberOfLines={1}>
           {host?.name ?? 'Computer'}
         </Text>
+        <NotifyButton hostId={props.hostId} />
       </View>
       <View style={{ paddingHorizontal: 16, paddingTop: 12, gap: 6 }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>

@@ -3,13 +3,15 @@
 import assert from 'node:assert/strict';
 import { statSync } from 'node:fs';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { decodePairingUri, generateKeyPair, SotdaeClient, type CloseInfo } from '@sotdae/protocol';
 import { controlRequest, type ControlMessage, type PairingInfo } from '../src/control.ts';
 import { startDaemon } from '../src/daemon.ts';
 import { DeviceStore } from '../src/devices.ts';
 import { silentLogger } from '../src/log.ts';
+import type { PushMessage } from '../src/push.ts';
 import { paths } from '../src/state.ts';
-import { createSocket, tempDir } from './helpers.ts';
+import { FakeAdapter, createSocket, tempDir } from './helpers.ts';
 
 test('pair through the control socket, connect, and revoke', async () => {
   const { dir, remove } = tempDir();
@@ -122,6 +124,76 @@ test('cancelling `pair` withdraws its code', async () => {
       }),
       { rejectReason: 'pairing_invalid' },
     );
+  } finally {
+    await daemon.close();
+    remove();
+  }
+});
+
+test('an agent waiting for approval is pushed to a paired phone that is not connected, and revoking ends it', async () => {
+  const { dir, remove } = tempDir();
+  const agent = new FakeAdapter();
+  const sent: PushMessage[] = [];
+  const daemon = await startDaemon({
+    stateDir: dir,
+    port: 0,
+    listen: '127.0.0.1',
+    log: silentLogger,
+    addresses: () => ['127.0.0.1'],
+    presetsPath: '/usr/bin:/bin',
+    agents: [agent],
+    pushDelayMs: 20,
+    pushSender: {
+      send: async (messages) => {
+        sent.push(...messages);
+        return messages.map(() => ({ ok: true }));
+      },
+    },
+  });
+  try {
+    const files = paths(dir);
+    let resolveInfo!: (info: PairingInfo) => void;
+    const infoPromise = new Promise<PairingInfo>((resolve) => (resolveInfo = resolve));
+    const pairing = controlRequest(files.controlSocket, { op: 'pair' }, (message) => {
+      if ('pairing' in message) resolveInfo(message.pairing);
+      return 'event' in message;
+    });
+    const offer = decodePairingUri((await infoPromise).uri);
+    const client = await SotdaeClient.connect({
+      url: `ws://127.0.0.1:${offer.port}/`,
+      createSocket,
+      hostPublicKey: offer.hostPublicKey,
+      deviceKey: generateKeyPair(),
+      deviceName: 'phone',
+      client: { name: 'test', version: '0' },
+      pairingToken: offer.token,
+    });
+    await pairing.done;
+    await client.setPush({ token: { service: 'expo', token: 'ExponentPushToken[t]' }, muted: false, mutedSessions: [] });
+    const session = await client.createSession({ preset: 'claude', cols: 80, rows: 24 });
+    const host = agent.hosts.at(-1)!;
+
+    // Connected: the phone sees the event live, so nothing is pushed.
+    host.emit({ type: 'approval', id: 'a1', title: 'Run it?', detail: 'make', choices: [] });
+    await sleep(100);
+    assert.equal(sent.length, 0);
+
+    // In the background the app closes its connection.
+    const closed = new Promise((resolve) => client.onClose(resolve));
+    client.close();
+    await closed;
+    host.emit({ type: 'turn_finished', turnId: 't1', status: 'completed' });
+    await sleep(100);
+    assert.deepEqual(
+      sent.map((m) => m.data),
+      [{ type: 'finished', hostId: daemon.hostId, sessionId: session.id }],
+    );
+
+    const devices = new DeviceStore(files.devices).list();
+    await controlRequest(files.controlSocket, { op: 'revoke', device: devices[0]!.id }, () => true).done;
+    host.emit({ type: 'turn_finished', turnId: 't2', status: 'failed' });
+    await sleep(100);
+    assert.equal(sent.length, 1, 'a revoked device gets nothing');
   } finally {
     await daemon.close();
     remove();
