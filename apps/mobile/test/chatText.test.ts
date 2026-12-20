@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parseUnified } from '../src/chat/diff.ts';
 import { highlightLine, languageFor } from '../src/chat/highlight.ts';
-import { segments } from '../src/chat/markdown.ts';
+import { inlineCode, segments } from '../src/chat/markdown.ts';
 
 test('a unified diff gets old and new line numbers per hunk', () => {
   const lines = parseUnified('@@ -3,3 +3,4 @@ def f():\n a = 1\n-b = 2\n+b = 3\n+c = 4\n d\n@@ -20 +21 @@\n-x\n+y\n\\ No newline at end of file\n');
@@ -96,4 +96,16 @@ test('messages split into prose and fenced code, also while a fence is still ope
     { kind: 'code', text: 'line 1\n```\nline 2' },
   ]);
   assert.deepEqual(segments('No code here.'), [{ kind: 'text', text: 'No code here.' }]);
+});
+
+test('inline code spans lose their backticks; unmatched backticks stay text', () => {
+  assert.deepEqual(inlineCode('I created `NOTES.md` and ``a`b``.'), [
+    { text: 'I created ', code: false },
+    { text: 'NOTES.md', code: true },
+    { text: ' and ', code: false },
+    { text: 'a`b', code: true },
+    { text: '.', code: false },
+  ]);
+  assert.deepEqual(inlineCode('a ` b'), [{ text: 'a ` b', code: false }]);
+  assert.deepEqual(inlineCode('``x`'), [{ text: '``x`', code: false }]);
 });
