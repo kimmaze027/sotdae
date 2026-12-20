@@ -53,7 +53,7 @@ function HostRow(props: {
   const forget = () =>
     Alert.alert(
       `Forget ${props.host.name}?`,
-      'This phone stops connecting to it. To also remove the phone on the computer, run `sotdae-host devices revoke`.',
+      'This phone stops connecting to it and asks it to stop sending notifications here. If the computer is out of reach now, it may keep sending them until the app reaches it again. To remove the phone on the computer for good, run `sotdae-host devices revoke` there.',
       [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Forget', style: 'destructive', onPress: () => void hosts.forget(props.host.id) },

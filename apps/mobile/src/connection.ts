@@ -17,8 +17,16 @@ import {
   type SocketLike,
 } from '@sotdae/protocol';
 import { conflictingHost, isFatal, moreSpecific, verifiedHostId } from './hostPolicy';
-import { pushNotifications } from './notifications';
-import { getDeviceKey, loadHosts, removeHost, saveHost, type StoredHost } from './storage';
+import { pushNotifications, setPairedHostCheck, stopPush } from './notifications';
+import {
+  getDeviceKey,
+  loadForgottenHosts,
+  loadHosts,
+  removeHost,
+  saveForgottenHosts,
+  saveHost,
+  type StoredHost,
+} from './storage';
 
 const APP_VERSION: string = Constants.expoConfig?.version ?? '0.0.0';
 const CLIENT = { name: `sotdae-${Platform.OS}`, version: APP_VERSION };
@@ -276,8 +284,12 @@ class HostRegistry {
   private readonly listeners = new Set<Listener>();
   private foreground = AppState.currentState === 'active';
   private snapshot: { loaded: boolean; hosts: StoredHost[] } = { loaded: false, hosts: [] };
+  /** Forgotten hosts that were out of reach, still to be told to stop pushing. */
+  private forgotten: StoredHost[] = [];
+  private stopping: Promise<void> | null = null;
 
   constructor() {
+    setPairedHostCheck((hostId) => this.hosts.some((h) => h.id === hostId));
     AppState.addEventListener('change', (state) => {
       const foreground = state === 'active';
       if (foreground === this.foreground) return;
@@ -286,6 +298,7 @@ class HostRegistry {
         if (foreground) connection.resume();
         else connection.pause();
       }
+      if (foreground) void this.stopForgottenPushes();
     });
   }
 
@@ -299,9 +312,11 @@ class HostRegistry {
   async load(): Promise<void> {
     if (this.loaded) return;
     this.hosts = await loadHosts();
+    this.forgotten = await loadForgottenHosts();
     this.loaded = true;
     for (const host of this.hosts) this.ensureConnection(host);
     this.publish();
+    void this.stopForgottenPushes();
   }
 
   connection(hostId: string): HostConnection | undefined {
@@ -349,6 +364,7 @@ class HostRegistry {
     this.connections.get(host.id)?.pause();
     this.connections.delete(host.id);
     this.hosts = [...this.hosts.filter((h) => h.id !== host.id), host];
+    if (this.forgotten.some((h) => h.id === host.id)) await this.setForgotten(this.forgotten.filter((h) => h.id !== host.id));
     const connection = this.createConnection(host);
     connection.adopt(client, address);
     if (!this.foreground) connection.pause();
@@ -358,15 +374,50 @@ class HostRegistry {
 
   /**
    * Forgets a host on this phone. The host keeps the device until revoked
-   * there, but stops pushing to it if it is connected now.
+   * there, but is told to stop pushing to it: now if it is connected, else
+   * the next time the app reaches it.
    */
   async forget(hostId: string): Promise<void> {
-    await pushNotifications.forgetHost(hostId);
+    const host = this.hosts.find((h) => h.id === hostId);
+    const told = await pushNotifications.forgetHost(hostId);
+    if (!told && host) await this.setForgotten([...this.forgotten.filter((h) => h.id !== hostId), host]);
     await removeHost(hostId);
     this.connections.get(hostId)?.pause();
     this.connections.delete(hostId);
     this.hosts = this.hosts.filter((h) => h.id !== hostId);
     this.publish();
+  }
+
+  /** Tells each forgotten host that can be reached to stop pushing to this phone. */
+  private stopForgottenPushes(): Promise<void> {
+    this.stopping ??= (async () => {
+      const deviceKey = await getDeviceKey();
+      for (const host of this.forgotten) {
+        let done: boolean;
+        try {
+          const { client } = await connectAny({
+            addresses: host.addresses,
+            port: host.port,
+            hostPublicKey: fromBase64(host.hostPublicKey),
+            deviceKey,
+          });
+          done = await stopPush(client);
+          client.close();
+        } catch (error) {
+          // A host that no longer knows this phone (revoked) keeps no token for it.
+          done = error instanceof ConnectError && isFatal(error);
+        }
+        if (done) await this.setForgotten(this.forgotten.filter((h) => h.id !== host.id));
+      }
+    })().finally(() => {
+      this.stopping = null;
+    });
+    return this.stopping;
+  }
+
+  private async setForgotten(hosts: StoredHost[]): Promise<void> {
+    this.forgotten = hosts;
+    await saveForgottenHosts(hosts);
   }
 
   private ensureConnection(host: StoredHost): void {

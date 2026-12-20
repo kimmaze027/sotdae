@@ -81,6 +81,11 @@ export function settingsFor(prefs: PushPrefs, hostId: string, token: string | nu
   };
 }
 
+/** Whether a notification names a host that is paired on this phone. */
+export function fromPairedHost(data: unknown, isPaired: (hostId: string) => boolean): boolean {
+  return typeof data === 'object' && data !== null && 'hostId' in data && typeof data.hostId === 'string' && isPaired(data.hostId);
+}
+
 /**
  * The session a tapped notification is about, if it names a paired host and
  * a well-formed session id. A payload is never trusted beyond that: the
