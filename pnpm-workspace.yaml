@@ -2,6 +2,9 @@ packages:
   - apps/*
   - packages/*
 
+allowBuilds:
+  node-pty: true
+
 overrides:
   # Expo SDK 58's @expo/fingerprint asks for minimatch ^10, which has no fix
   # for GHSA-g3hv-75wg-m249 and GHSA-c859-jr93-m5j4 (fixed in 11.0.8).
