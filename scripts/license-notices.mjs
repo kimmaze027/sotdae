@@ -39,16 +39,12 @@ function fence(text) {
 
 function render() {
   const sections = [];
-  let skippedPlatformBinaries = 0;
 
   for (const entry of listInstalledLicenses(['--filter', APP, '--prod'])) {
     const manifest = readJson(join(entry.path, 'package.json'));
     // Prebuilt binaries for one OS or CPU differ per machine, so listing them
     // would make this file depend on where it was generated.
-    if (manifest.os || manifest.cpu) {
-      skippedPlatformBinaries += 1;
-      continue;
-    }
+    if (manifest.os || manifest.cpu) continue;
     const lines = [`## ${entry.name}@${entry.version}`, '', `- License: ${entry.license}`];
     const source = repositoryUrl(manifest);
     if (source) lines.push(`- Source: ${source}`);
@@ -74,8 +70,8 @@ function render() {
     '',
     `This file lists the ${sections.length} third-party packages that the Sotdae mobile app`,
     '(`apps/mobile`) depends on in production, with their licenses and copyright notices.',
-    `${skippedPlatformBinaries} OS- or CPU-specific prebuilt binary packages are not listed because the set`,
-    'installed differs per machine. They are build tooling, not part of the app bundle, and',
+    'OS- or CPU-specific prebuilt binary packages are not listed because the set installed',
+    'differs per machine. They are build tooling, not part of the app bundle, and',
     '`pnpm license:check` still verifies their licenses.',
     '',
   ].join('\n');
