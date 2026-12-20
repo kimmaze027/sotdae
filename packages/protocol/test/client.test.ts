@@ -173,3 +173,50 @@ test('a device name with control characters is refused before connecting', async
   assert.equal(error.failure, 'protocol');
   assert.equal(opened, false);
 });
+
+/** Completes the handshake with a welcome for `version`; returns the client and the host side. */
+async function connected(version: number, versions?: number[]) {
+  const socket = new FakeSocket();
+  const result = SotdaeClient.connect({
+    url: 'ws://192.0.2.1:7310',
+    createSocket: () => socket,
+    hostPublicKey: hostKey.publicKey,
+    deviceKey: generateKeyPair(),
+    deviceName: 'phone',
+    client: { name: 'test', version: '0' },
+    timeoutMs: 2000,
+    ...(versions ? { versions } : {}),
+  });
+  const session = answer(socket, { ok: true, host: { name: 'demo-host', id: 'x' } });
+  const hello = decodeClientMessage(session.decrypt(socket.sent[1]!));
+  send(socket, session, { t: 'welcome', version, host: { name: 'demo-host', version: '0' }, presets: [] });
+  return { client: await result, socket, session, hello };
+}
+
+test('the client offers every supported version unless told otherwise', async () => {
+  const v2 = await connected(2);
+  assert.deepEqual(v2.hello.t === 'hello' && v2.hello.versions, [1, 2]);
+  assert.equal(v2.client.supportsAgents, true);
+  const v1 = await connected(1, [1]);
+  assert.deepEqual(v1.hello.t === 'hello' && v1.hello.versions, [1]);
+  assert.equal(v1.client.supportsAgents, false);
+});
+
+test('agent events reach listeners and approve resolves on ack', async () => {
+  const { client, socket, session } = await connected(2);
+  const events: unknown[] = [];
+  client.onEvent((event) => events.push(event));
+  const agent: ServerMessage = { t: 'agent', sessionId: 's1', seq: 3, event: { type: 'turn_started', turnId: 't1' } };
+  send(socket, session, agent);
+  assert.deepEqual(events, [agent]);
+
+  const approved = client.approve('s1', 'a1', 'allow');
+  const request = decodeClientMessage(session.decrypt(socket.sent.at(-1)!));
+  assert.deepEqual(request, { t: 'approve', id: 1, sessionId: 's1', approvalId: 'a1', choiceId: 'allow' });
+  send(socket, session, { t: 'ack', id: 1 });
+  await approved;
+
+  const prompted = client.prompt('s1', 'next');
+  send(socket, session, { t: 'error', id: 2, code: 'unsupported', message: 'No agent.' });
+  await assert.rejects(prompted, { code: 'unsupported' });
+});

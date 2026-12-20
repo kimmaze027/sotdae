@@ -2,6 +2,7 @@
 // version negotiation, and dispatch of client messages to the session manager.
 import type { AddressInfo } from 'node:net';
 import {
+  AGENT_PROTOCOL_VERSION,
   CloseCode,
   IKResponder,
   NOISE_PROLOGUE,
@@ -72,6 +73,8 @@ function toBytes(data: RawData): Uint8Array {
 
 class Connection {
   private state: 'handshake' | 'hello' | 'ready' | 'closed' = 'handshake';
+  /** The protocol version agreed in `hello`; 0 before that. */
+  private version = 0;
   private readonly responder: IKResponder;
   private transport: TransportSession | null = null;
   device: PairedDevice | null = null;
@@ -272,6 +275,7 @@ class Connection {
     if (!this.device || !options.devices.list().some((d) => d.id === this.device!.id)) return this.revoke();
     clearTimeout(this.timer);
     this.state = 'ready';
+    this.version = version;
     this.authenticated();
     options.devices.touch(this.device.id);
     const client = `${escapeUnprintable(message.client.name)} ${escapeUnprintable(message.client.version)}`;
@@ -326,7 +330,9 @@ class Connection {
       }
       case 'attach': {
         this.attachments.get(message.sessionId)?.detach();
-        const attachment = sessions.attach(message.sessionId, message.fromSeq, (event) => this.sendStream(event));
+        // Agent events do not exist yet, so only output can be filtered out.
+        const terminal = message.streams?.includes('terminal') ?? true;
+        const attachment = sessions.attach(message.sessionId, message.fromSeq, (event) => this.sendStream(event, terminal));
         this.attachments.set(message.sessionId, attachment);
         this.send({
           t: 'attached',
@@ -335,7 +341,7 @@ class Connection {
           replayFrom: attachment.replayFrom,
           truncated: attachment.truncated,
         });
-        for (const event of attachment.replay) this.sendStream(event);
+        for (const event of attachment.replay) this.sendStream(event, terminal);
         return;
       }
       case 'detach':
@@ -349,12 +355,20 @@ class Connection {
         return sessions.write(message.sessionId, fromBase64(message.data));
       case 'resize':
         return sessions.resize(message.sessionId, message.cols, message.rows);
+      case 'approve':
+      case 'prompt':
+      case 'interrupt':
+      case 'push':
+        if (this.version < AGENT_PROTOCOL_VERSION) {
+          return this.send({ t: 'error', id: message.id, code: 'bad_request', message: `\`${message.t}\` needs protocol version 2.` });
+        }
+        return this.send({ t: 'error', id: message.id, code: 'unsupported', message: 'This host has no agent adapters yet.' });
     }
   }
 
-  private sendStream(event: StreamEvent): void {
-    if (event.t === 'output') this.send({ ...event, data: toBase64(event.data) });
-    else this.send(event);
+  private sendStream(event: StreamEvent, terminal: boolean): void {
+    if (event.t === 'exit') this.send(event);
+    else if (terminal) this.send({ ...event, data: toBase64(event.data) });
   }
 }
 

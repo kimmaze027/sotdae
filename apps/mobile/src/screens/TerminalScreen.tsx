@@ -51,7 +51,8 @@ export function TerminalScreen(props: { hostId: string; sessionId: string; onBac
     if (!client || !ready) return;
     let active = true;
     const off = client.onEvent((event) => {
-      if (event.t === 'sessions' || event.sessionId !== props.sessionId) return;
+      // Agent events belong to the chat view; this attachment asks for none.
+      if (event.t === 'sessions' || event.t === 'agent' || event.sessionId !== props.sessionId) return;
       if (event.seq <= lastSeq.current) return; // Already shown (replay overlap).
       lastSeq.current = event.seq;
       if (event.t === 'output') terminal.current?.write(event.data);

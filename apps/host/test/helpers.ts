@@ -69,7 +69,7 @@ export async function startTestHost(options: { now?: () => number; server?: Serv
 
 export function connect(
   host: TestHost,
-  options: { deviceKey?: KeyPair; token?: Uint8Array; hostPublicKey?: Uint8Array; deviceName?: string } = {},
+  options: { deviceKey?: KeyPair; token?: Uint8Array; hostPublicKey?: Uint8Array; deviceName?: string; versions?: number[] } = {},
 ): Promise<SotdaeClient> {
   return SotdaeClient.connect({
     url: host.url,
@@ -79,6 +79,7 @@ export function connect(
     deviceName: options.deviceName ?? 'test phone',
     client: { name: 'test', version: '0' },
     ...(options.token ? { pairingToken: options.token } : {}),
+    ...(options.versions ? { versions: options.versions } : {}),
     timeoutMs: 3000,
   });
 }
