@@ -4,6 +4,8 @@ import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { PAIRING_URI_PREFIX } from '@sotdae/protocol';
 import { hosts } from './src/connection';
+import { onNotificationOpened } from './src/notifications';
+import { notificationTarget } from './src/pushPrefs';
 import { ChatScreen } from './src/screens/ChatScreen';
 import { DiffScreen } from './src/screens/DiffScreen';
 import { HostsScreen } from './src/screens/HostsScreen';
@@ -29,6 +31,26 @@ export default function App() {
   useEffect(() => {
     void hosts.load();
   }, []);
+
+  // A tapped notification opens the chat of the session it is about.
+  useEffect(
+    () =>
+      onNotificationOpened((data) => {
+        void hosts.load().then(() => {
+          const target = notificationTarget(
+            data,
+            hosts.getSnapshot().hosts.map((h) => h.id),
+          );
+          if (!target) return;
+          setStack([
+            { name: 'hosts' },
+            { name: 'sessions', hostId: target.hostId },
+            { name: 'chat', hostId: target.hostId, sessionId: target.sessionId },
+          ]);
+        });
+      }),
+    [],
+  );
 
   // A pairing link (from the system camera or another app) opens the pair
   // screen, which asks before pairing.

@@ -423,6 +423,7 @@ export interface Attachment {
 export class SessionManager {
   private readonly sessions = new Map<string, Session>();
   private readonly changeListeners = new Set<() => void>();
+  private readonly agentListeners = new Set<(sessionId: string, event: AgentEvent) => void>();
   private readonly spawn: SpawnPty;
   private readonly env: Record<string, string>;
   private readonly defaultCwd: string;
@@ -463,6 +464,12 @@ export class SessionManager {
     return () => this.changeListeners.delete(listener);
   }
 
+  /** Called with every agent event any session emits, after it was numbered and sent. */
+  onAgentEvent(listener: (sessionId: string, event: AgentEvent) => void): () => void {
+    this.agentListeners.add(listener);
+    return () => this.agentListeners.delete(listener);
+  }
+
   /**
    * Starts a session. With `agent`, the command is that agent's CLI and runs
    * with its adapter when the CLI passed the adapter's check; otherwise it
@@ -499,8 +506,12 @@ export class SessionManager {
       const host: AgentHost = {
         emit: (event) => {
           const checked = agentEventSchema.safeParse(event);
-          if (checked.success) session?.emitAgent(checked.data);
-          else this.log.error(`session ${id}: dropped an invalid ${event.type} event from the ${setup.adapter.kind} adapter`);
+          if (!checked.success) {
+            this.log.error(`session ${id}: dropped an invalid ${event.type} event from the ${setup.adapter.kind} adapter`);
+          } else if (session?.state === 'running') {
+            session.emitAgent(checked.data);
+            this.agentEvent(id, checked.data);
+          }
         },
         setState: (state, problem) => {
           if (!session?.agent || session.state !== 'running') return;
@@ -662,6 +673,16 @@ export class SessionManager {
     const session = this.sessions.get(id);
     if (!session) throw new SessionError('not_found', 'No such session.');
     return session;
+  }
+
+  private agentEvent(sessionId: string, event: AgentEvent): void {
+    for (const listener of this.agentListeners) {
+      try {
+        listener(sessionId, event);
+      } catch (error) {
+        this.log.error(`agent event listener failed: ${String(error)}`);
+      }
+    }
   }
 
   private changed(): void {
