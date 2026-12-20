@@ -49,7 +49,7 @@ function setup(devices: Record<string, { token: string | null; muted?: boolean; 
   return { dir, remove, store, paired, sender, notifier, events, settle };
 }
 
-const approval = (id: string): AgentEvent => ({ type: 'approval', id, title: 'Run rm -rf build?', detail: 'rm -rf build', choices: [] });
+const approval = (id: string): AgentEvent => ({ type: 'approval', id, title: 'Run rm -rf build?', detail: 'rm -rf build', truncated: false, choices: [] });
 const resolved = (id: string): AgentEvent => ({ type: 'approval_resolved', id, choiceId: null, by: 'terminal' });
 
 test('an open approval is pushed with nothing but its kind and opaque ids', async () => {
