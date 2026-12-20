@@ -5,11 +5,13 @@
 import * as SecureStore from 'expo-secure-store';
 import { fromBase64, generateKeyPair, publicKeyFromSecret, toBase64, type KeyPair } from '@sotdae/protocol';
 
-const OPTIONS: SecureStore.SecureStoreOptions = {
+/** Readable only on this device after the first unlock; not in backups. Used for every item the app stores. */
+export const OPTIONS: SecureStore.SecureStoreOptions = {
   keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
 };
 const DEVICE_KEY = 'sotdae.device-key';
 const HOST_INDEX = 'sotdae.hosts';
+const FORGOTTEN = 'sotdae.forgotten-hosts';
 const hostItem = (id: string) => `sotdae.host.${id}`;
 
 export interface StoredHost {
@@ -67,6 +69,22 @@ export async function saveHost(host: StoredHost): Promise<void> {
   if (!ids.includes(host.id)) {
     await SecureStore.setItemAsync(HOST_INDEX, JSON.stringify([...ids, host.id]), OPTIONS);
   }
+}
+
+/**
+ * Hosts forgotten while out of reach, which may still push to this phone.
+ * The app tells each one to stop when it can reach it again.
+ */
+export async function loadForgottenHosts(): Promise<StoredHost[]> {
+  const raw = await SecureStore.getItemAsync(FORGOTTEN, OPTIONS);
+  const hosts: unknown = raw ? JSON.parse(raw) : [];
+  // Written only by saveForgottenHosts on this device, from StoredHost values.
+  const stored = hosts as StoredHost[];
+  return Array.isArray(hosts) ? stored : [];
+}
+
+export async function saveForgottenHosts(hosts: readonly StoredHost[]): Promise<void> {
+  await SecureStore.setItemAsync(FORGOTTEN, JSON.stringify(hosts), OPTIONS);
 }
 
 export async function removeHost(id: string): Promise<void> {
