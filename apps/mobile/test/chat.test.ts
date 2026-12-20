@@ -18,6 +18,7 @@ const approval: AgentEvent = {
   toolId: 't1',
   title: 'Run this command?',
   detail: 'npm test',
+  truncated: false,
   choices: [
     { id: 'allow', label: 'Allow', kind: 'approve' },
     { id: 'deny', label: 'Deny', kind: 'deny' },
@@ -135,6 +136,9 @@ test('a missing stretch of history is announced in place', () => {
   assert.deepEqual(summary(first), ['info: Earlier parts of this conversation are no longer on the computer.']);
   const later = chatReducer(apply(turn), { type: 'gap' });
   assert.equal(summary(later).at(-1), 'info: Some events were missed while disconnected.');
+  // The open approval may have been answered among the missed events.
+  assert.equal(approvalOf(later, 'a1')?.stale, true);
+  assert.equal(approvalOf(apply(turn), 'a1')?.stale, false);
 });
 
 function storeWith(events: AgentEvent[]): ChatStore {
@@ -213,4 +217,21 @@ test('only the choices the agent offered can be sent', async () => {
   const store = storeWith(turn);
   assert.equal(await answerApproval(store, 'a1', 'always', async () => assert.fail('sent')), false);
   assert.equal(await answerApproval(store, 'nope', 'allow', async () => assert.fail('sent')), false);
+});
+
+test('a request whose detail was cut keeps only its deny choices, so it cannot be approved', async () => {
+  const cut: AgentEvent = {
+    ...approval,
+    detail: 'echo ok',
+    truncated: true,
+    choices: [
+      { id: 'allow', label: 'Allow', kind: 'approve' },
+      { id: 'always', label: "Allow, and don't ask again", kind: 'other', scope: 'Saves a rule.' },
+      { id: 'deny', label: 'Deny', kind: 'deny' },
+    ],
+  };
+  const store = storeWith([cut]);
+  assert.deepEqual(approvalOf(store.getState(), 'a1')?.choices.map((c) => c.id), ['deny']);
+  assert.equal(await answerApproval(store, 'a1', 'allow', async () => assert.fail('sent')), false);
+  assert.equal(await answerApproval(store, 'a1', 'always', async () => assert.fail('sent')), false);
 });
