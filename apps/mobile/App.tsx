@@ -4,6 +4,8 @@ import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { PAIRING_URI_PREFIX } from '@sotdae/protocol';
 import { hosts } from './src/connection';
+import { ChatScreen } from './src/screens/ChatScreen';
+import { DiffScreen } from './src/screens/DiffScreen';
 import { HostsScreen } from './src/screens/HostsScreen';
 import { PairScreen } from './src/screens/PairScreen';
 import { SessionsScreen } from './src/screens/SessionsScreen';
@@ -13,12 +15,16 @@ type Route =
   | { name: 'hosts' }
   | { name: 'pair'; uri?: string }
   | { name: 'sessions'; hostId: string }
-  | { name: 'terminal'; hostId: string; sessionId: string };
+  | { name: 'terminal'; hostId: string; sessionId: string }
+  | { name: 'chat'; hostId: string; sessionId: string }
+  | { name: 'diff'; hostId: string; sessionId: string; diffId: string };
 
 export default function App() {
   const [stack, setStack] = useState<Route[]>([{ name: 'hosts' }]);
   const push = useCallback((route: Route) => setStack((s) => [...s, route]), []);
   const back = useCallback(() => setStack((s) => (s.length > 1 ? s.slice(0, -1) : s)), []);
+  /** Switches the top screen, as between the chat and the terminal of one session. */
+  const replace = useCallback((route: Route) => setStack((s) => [...s.slice(0, -1), route]), []);
 
   useEffect(() => {
     void hosts.load();
@@ -70,13 +76,42 @@ export default function App() {
         <SessionsScreen
           hostId={route.hostId}
           onBack={back}
-          onOpenSession={(sessionId) => push({ name: 'terminal', hostId: route.hostId, sessionId })}
+          onOpenSession={(sessionId, view) => push({ name: view, hostId: route.hostId, sessionId })}
         />
       );
       break;
     case 'terminal':
       screen = (
-        <TerminalScreen key={route.sessionId} hostId={route.hostId} sessionId={route.sessionId} onBack={back} />
+        <TerminalScreen
+          key={route.sessionId}
+          hostId={route.hostId}
+          sessionId={route.sessionId}
+          onBack={back}
+          onChat={() => replace({ name: 'chat', hostId: route.hostId, sessionId: route.sessionId })}
+        />
+      );
+      break;
+    case 'chat':
+      screen = (
+        <ChatScreen
+          key={route.sessionId}
+          hostId={route.hostId}
+          sessionId={route.sessionId}
+          onBack={back}
+          onTerminal={() => replace({ name: 'terminal', hostId: route.hostId, sessionId: route.sessionId })}
+          onOpenDiff={(diffId) => push({ name: 'diff', hostId: route.hostId, sessionId: route.sessionId, diffId })}
+        />
+      );
+      break;
+    case 'diff':
+      screen = (
+        <DiffScreen
+          key={`${route.sessionId}/${route.diffId}`}
+          hostId={route.hostId}
+          sessionId={route.sessionId}
+          diffId={route.diffId}
+          onBack={back}
+        />
       );
       break;
   }

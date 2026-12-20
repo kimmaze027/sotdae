@@ -29,7 +29,7 @@ function resizeSession(client: SotdaeClient, sessionId: string, cols: number, ro
   }
 }
 
-export function TerminalScreen(props: { hostId: string; sessionId: string; onBack: () => void }) {
+export function TerminalScreen(props: { hostId: string; sessionId: string; onBack: () => void; onChat: () => void }) {
   const connection = hosts.connection(props.hostId);
   const state = useConnectionState(connection);
   const sessions = useSessions(connection);
@@ -154,6 +154,11 @@ export function TerminalScreen(props: { hostId: string; sessionId: string; onBac
             {client ? (exited ? 'Exited' : 'Running') : status.text}
           </Text>
         </View>
+        {session?.agent ? (
+          <Pressable onPress={props.onChat} hitSlop={8} accessibilityRole="button" accessibilityLabel="Show the chat">
+            <Text style={common.headerAction}>Chat</Text>
+          </Pressable>
+        ) : null}
         {client && !exited ? (
           <Pressable onPress={kill} hitSlop={8} accessibilityRole="button">
             <Text style={[common.headerAction, { color: colors.bad }]}>End</Text>
