@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { ActivityIndicator, FlatList, Pressable, ScrollView, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import type { SessionInfo } from '@sotdae/protocol';
+import { AGENT_LABELS } from '../chat/ChatItems';
 import { hosts } from '../connection';
 import { colors, common, describeConnection, useConnectionState, useHosts, useNow, useSessions } from '../ui';
 
@@ -10,7 +11,7 @@ const INITIAL_SIZE = { cols: 80, rows: 24 };
 
 export function SessionsScreen(props: {
   hostId: string;
-  onOpenSession: (sessionId: string) => void;
+  onOpenSession: (sessionId: string, view: 'chat' | 'terminal') => void;
   onBack: () => void;
 }) {
   const { hosts: list } = useHosts();
@@ -30,7 +31,7 @@ export function SessionsScreen(props: {
     setError(null);
     try {
       const session = await client.createSession({ preset: presetId, ...INITIAL_SIZE });
-      props.onOpenSession(session.id);
+      props.onOpenSession(session.id, viewFor(session));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -98,11 +99,16 @@ export function SessionsScreen(props: {
   );
 }
 
-function SessionRow(props: { session: SessionInfo; now: number; onOpen: (id: string) => void }) {
+/** Agent sessions open in the chat, unless their integration is unavailable. */
+function viewFor(session: SessionInfo): 'chat' | 'terminal' {
+  return session.agent && session.agent.state !== 'unavailable' ? 'chat' : 'terminal';
+}
+
+function SessionRow(props: { session: SessionInfo; now: number; onOpen: (id: string, view: 'chat' | 'terminal') => void }) {
   const { session } = props;
   const running = session.state === 'running';
   return (
-    <Pressable style={common.row} onPress={() => props.onOpen(session.id)} accessibilityRole="button">
+    <Pressable style={common.row} onPress={() => props.onOpen(session.id, viewFor(session))} accessibilityRole="button">
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
         <View
           style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: running ? colors.good : colors.muted }}
@@ -115,6 +121,13 @@ function SessionRow(props: { session: SessionInfo; now: number; onOpen: (id: str
       <Text style={common.muted} numberOfLines={1}>
         {session.command.join(' ')} · {session.cwd}
       </Text>
+      {session.agent ? (
+        <Text style={[common.muted, session.agent.state === 'unavailable' ? { color: colors.warn } : null]} numberOfLines={2}>
+          {AGENT_LABELS[session.agent.kind]}
+          {session.agent.version ? ` ${session.agent.version}` : ''}
+          {session.agent.state === 'unavailable' ? ` · terminal only: ${session.agent.problem ?? 'integration unavailable'}` : ' · chat'}
+        </Text>
+      ) : null}
       {running ? null : (
         <Text style={common.muted}>
           Exited{session.exitCode === null ? '' : ` with code ${session.exitCode}`}
