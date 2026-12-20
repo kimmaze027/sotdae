@@ -13,6 +13,7 @@ import { AGENT_PROTOCOL_VERSION, type SotdaeClient } from '@sotdae/protocol';
 import {
   EMPTY_PREFS,
   forgetHost,
+  fromPairedHost,
   parsePrefs,
   pruneSessions,
   setHostMuted,
@@ -20,6 +21,7 @@ import {
   settingsFor,
   type PushPrefs,
 } from './pushPrefs.ts';
+import { OPTIONS as STORE_OPTIONS } from './storage';
 
 const PREFS_KEY = 'sotdae.push-prefs';
 /** The Android channel the host's messages name. */
@@ -36,15 +38,21 @@ interface Snapshot {
   status: PushStatus;
 }
 
-// The app is open: show what arrives anyway, as it is about a host this phone
-// may not be connected to right now.
+/** Whether a host id belongs to a host paired on this phone; set by the host registry. */
+let isPairedHost: (hostId: string) => boolean = () => false;
+
+export function setPairedHostCheck(check: (hostId: string) => boolean): void {
+  isPairedHost = check;
+}
+
+// The app is open: show what arrives, as it is about a host this phone may not
+// be connected to right now, unless it comes from a host that is not paired
+// here (such as one forgotten while out of reach).
 Notifications.setNotificationHandler({
-  handleNotification: async () => ({
-    shouldShowBanner: true,
-    shouldShowList: true,
-    shouldPlaySound: false,
-    shouldSetBadge: false,
-  }),
+  handleNotification: async (notification) => {
+    const shown = fromPairedHost(notification.request.content.data, isPairedHost);
+    return { shouldShowBanner: shown, shouldShowList: shown, shouldPlaySound: false, shouldSetBadge: false };
+  },
 });
 
 function projectId(): string | undefined {
@@ -95,19 +103,19 @@ class PushNotifications {
 
   /**
    * The host is being removed from this phone: while still connected, it is
-   * told to stop pushing here. Run before the connection closes.
+   * told to stop pushing here. Run before the connection closes. Returns
+   * whether the host confirmed, or never had push from this phone.
    */
-  async forgetHost(hostId: string): Promise<void> {
+  async forgetHost(hostId: string): Promise<boolean> {
     const client = this.clients.get(hostId);
     this.clients.delete(hostId);
     this.update(forgetHost(this.snapshot.prefs, hostId));
-    if (client && client.welcome.version >= AGENT_PROTOCOL_VERSION) {
-      await client.setPush({ token: null, muted: true, mutedSessions: [] }).catch(() => {});
-    }
+    if (!client) return false;
+    return stopPush(client);
   }
 
   private async register(): Promise<void> {
-    this.set({ prefs: parsePrefs(await SecureStore.getItemAsync(PREFS_KEY)) });
+    this.set({ prefs: parsePrefs(await SecureStore.getItemAsync(PREFS_KEY, STORE_OPTIONS)) });
     this.set({ status: await this.requestToken() });
     // A rotated device token yields a new Expo token; hosts get it on the next sync.
     Notifications.addPushTokenListener(() => {
@@ -143,7 +151,7 @@ class PushNotifications {
   private update(prefs: PushPrefs, hostId?: string): void {
     if (prefs === this.snapshot.prefs) return;
     this.set({ prefs });
-    void SecureStore.setItemAsync(PREFS_KEY, JSON.stringify(prefs));
+    void SecureStore.setItemAsync(PREFS_KEY, JSON.stringify(prefs), STORE_OPTIONS);
     if (hostId !== undefined) this.sync(hostId);
   }
 
@@ -164,6 +172,18 @@ class PushNotifications {
 }
 
 export const pushNotifications = new PushNotifications();
+
+/**
+ * Tells a host to drop this phone's push token. A version 1 host never had
+ * one. False when the request failed.
+ */
+export async function stopPush(client: SotdaeClient): Promise<boolean> {
+  if (client.welcome.version < AGENT_PROTOCOL_VERSION) return true;
+  return client.setPush({ token: null, muted: true, mutedSessions: [] }).then(
+    () => true,
+    () => false,
+  );
+}
 
 export function usePush(): Snapshot {
   return useSyncExternalStore(pushNotifications.subscribe, pushNotifications.getSnapshot);
