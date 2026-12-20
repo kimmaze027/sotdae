@@ -5,6 +5,7 @@
 // changing a field needs a new protocol version.
 import { z } from 'zod';
 import { utf8Decode, utf8Encode } from './bytes.ts';
+import { printableText } from './text.ts';
 
 /** Protocol versions this build can speak, newest last. */
 export const SUPPORTED_PROTOCOL_VERSIONS: readonly number[] = [1];
@@ -30,6 +31,8 @@ const data = z
   .max(Math.ceil(MAX_DATA_BYTES / 3) * 4)
   .regex(BASE64);
 const shortText = z.string().max(256);
+/** Names and versions that people see; see text.ts. */
+const label = printableText(0, 256);
 const command = z.array(z.string().max(4096)).min(1).max(256);
 
 // --- Client to host ---------------------------------------------------------
@@ -37,7 +40,7 @@ const command = z.array(z.string().max(4096)).min(1).max(256);
 export const helloSchema = z.object({
   t: z.literal('hello'),
   versions: z.array(z.number().int().min(1)).min(1).max(32),
-  client: z.object({ name: shortText, version: shortText }),
+  client: z.object({ name: label, version: label }),
 });
 
 export const listSessionsSchema = z.object({ t: z.literal('list'), id: requestId });
@@ -97,7 +100,9 @@ export const presetSchema = z.object({
 export const sessionInfoSchema = z.object({
   id: sessionId,
   title: shortText,
+  /** For display: the host may shorten long argument lists and arguments. */
   command,
+  /** For display: the host may shorten a long path. */
   cwd: z.string().max(4096),
   /** Milliseconds since the Unix epoch. */
   createdAt: z.number().int().min(0),
@@ -112,7 +117,7 @@ export const sessionInfoSchema = z.object({
 export const welcomeSchema = z.object({
   t: z.literal('welcome'),
   version: z.number().int().min(1),
-  host: z.object({ name: shortText, version: shortText }),
+  host: z.object({ name: label, version: label }),
   presets: z.array(presetSchema).max(64),
 });
 
@@ -146,6 +151,8 @@ export const errorCodeSchema = z.enum([
   'spawn_failed',
   'limit',
   'internal',
+  /** The device was revoked; sent without an id right before close code 4009. */
+  'revoked',
 ]);
 
 export const errorSchema = z.object({

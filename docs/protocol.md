@@ -67,10 +67,32 @@ phone (initiator)                                   host (responder)
    - otherwise the token is consumed **before** message 2 is sent, and the
      device public key is stored in `devices.json` (mode 0600).
 4. The phone stores the host record (name, addresses, port, host public key)
-   only after it receives a successful message 2.
+   only after it receives a successful message 2. It computes the host id
+   itself from the pinned host key (see [Fingerprints](#fingerprints)) and
+   refuses a message 2 that reports a different id, so a host cannot take
+   over another host's entry on the phone.
 
 Later connections use `kind: "connect"`; the host accepts them only from a
 stored device key.
+
+### Fingerprints
+
+A key's fingerprint is the first 8 bytes of the SHA-256 of the 32-byte
+public key, as 16 lowercase hex digits in groups of 4
+(`4bc6-32e4-b07a-1018`). The host id is the fingerprint of the host static
+key; a device id is the fingerprint of the device key. `sotdae-host pair`
+prints both the host id and, once a phone pairs, the device id; the app shows
+the same two values, so the user can compare them.
+
+### Names
+
+Device names, host names, and the client and host names in `hello` and
+`welcome` are shown to people: the device name in the host operator's
+terminal and logs, the host name on the phone. They must not contain control
+characters (Unicode category Cc, which includes ESC), format characters (Cf,
+which includes bidi overrides and zero-width characters), or U+2028/U+2029.
+Receivers reject messages that break this rule, and the host also escapes
+names when it prints them.
 
 ## Handshake
 
@@ -126,6 +148,20 @@ After `ok: false` the host closes the WebSocket with code 4003. A rejection is
 sent inside message 2 so that the phone can trust it came from the real host
 and show the reason.
 
+WebSocket close frames are not authenticated: anyone who answers the address
+(another machine that holds the same LAN address on another network, or an
+attacker on the path) can send any close code. A client therefore treats a
+close code only as a description of a failure and keeps retrying. It stops
+only on a failure the host proved inside the Noise channel:
+
+- `ok: false` in message 2;
+- an `error` message with code `unsupported_version` or `revoked` before
+  `welcome`.
+
+When a device is revoked after message 1, or while it is connected, the host
+sends `{t:"error", code:"revoked"}` inside the channel before it closes with
+4009.
+
 ### Host behavior during the handshake
 
 - Message 1 must arrive within 10 seconds of the WebSocket upgrade, and the
@@ -133,20 +169,27 @@ and show the reason.
   with 4008.
 - If message 1 cannot be decrypted (the phone holds a different host key, or
   the frame is corrupted), the host closes with 4001 and sends nothing else.
-- The host limits concurrent unauthenticated connections (code 4013 when
-  busy) and the WebSocket frame size (64 KiB).
+- The host limits unauthenticated connections to 4 per remote IP address
+  and 16 in total, and closes the extra ones with 4013. A connection counts
+  until its TCP socket is gone, not just until the host sends a close frame,
+  and the host drops a socket that has not completed the closing handshake
+  within 2 seconds. It also limits the WebSocket frame size (64 KiB).
 
 ### WebSocket close codes
+
+These are hints for display and logs; see above for why a client must not
+treat them as authoritative.
 
 | Code | Meaning |
 | --- | --- |
 | 1000 | Normal close. |
 | 1001 | Host shutting down. |
+| 1011 | Internal error: the host could not send a message (a host bug). |
 | 4000 | Protocol error: undecryptable transport frame, invalid message, text frame. |
 | 4001 | Handshake failed: message 1 could not be read (wrong host key). |
 | 4003 | Not authorized: see the reason in message 2. |
 | 4008 | Handshake timeout. |
-| 4009 | The device was revoked while connected. |
+| 4009 | The device was revoked (after an encrypted `revoked` error). |
 | 4010 | No common protocol version. |
 | 4013 | Host busy. |
 
@@ -184,7 +227,7 @@ and closes with 4010.
 | `{t:"create", id, preset? , command?, cwd?, cols, rows}` | `{t:"created", id, session}` | `preset` is an id from `welcome.presets`; `command` is an argv array. Exactly one of them. |
 | `{t:"attach", id, sessionId, fromSeq?}` | `{t:"attached", id, session, replayFrom, truncated}` | Starts streaming; see below. |
 | `{t:"detach", id, sessionId}` | `{t:"detached", id, sessionId}` | Stops streaming; the process keeps running. |
-| `{t:"kill", id, sessionId}` | `{t:"killed", id, sessionId}` | Sends SIGHUP to the process group's leader, then SIGKILL after 3 s. |
+| `{t:"kill", id, sessionId}` | `{t:"killed", id, sessionId}` | Sends SIGHUP to the session's process group, then SIGKILL to it after 3 s. Jobs that an interactive shell moved into process groups of their own get the shell's own SIGHUP handling, not the SIGKILL. |
 | `{t:"ping", id}` | `{t:"pong", id}` | Liveness check. |
 
 Messages without a reply:
@@ -195,7 +238,9 @@ Messages without a reply:
 | `{t:"resize", sessionId, cols, rows}` | New terminal size (1-1000 each). The last resize from any client wins. |
 
 Errors: `{t:"error", id?, code, message}` with `code` one of `bad_request`,
-`unsupported_version`, `not_found`, `spawn_failed`, `limit`, `internal`.
+`unsupported_version`, `not_found`, `spawn_failed`, `limit`, `internal`,
+`revoked`. An error without `id` is about the connection; `revoked` and
+`unsupported_version` are followed by a close.
 
 A session is described by:
 
@@ -207,6 +252,10 @@ A session is described by:
 
 The host also sends `{t:"sessions", sessions}` without an `id` whenever the
 session list changes (created, exited, removed).
+
+`command` and `cwd` in a session description are for display. The host
+shortens long argument lists, long arguments, and long paths so that the full
+session list always fits in one message.
 
 ### Stream messages and sequence numbers
 
@@ -220,14 +269,18 @@ by exactly one per stream message of that session, independently of which
 client is attached. `lastSeq` in the session info is the newest one.
 
 The host keeps the most recent output of each session in a bounded buffer
-(256 KiB in version 1). `attach` with `fromSeq: N` means "I already have
+(in version 1, 256 KiB counting 64 bytes of overhead per message, and at
+most 4096 messages). It merges output that arrives within a few
+milliseconds into one message. `attach` with `fromSeq: N` means "I already have
 everything before N". The host replies `attached` with `replayFrom`, the
 first `seq` it is about to send, then replays the buffered stream messages
 from there, then continues live:
 
 - `fromSeq` omitted: replay everything still buffered.
 - `fromSeq` older than the buffer: replay the whole buffer and set
-  `truncated: true`; the client should reset its terminal before writing.
+  `truncated: true`. The client resets its terminal before it writes the
+  replay, because the missing output may have changed terminal modes (for
+  example the alternate screen) that the replay alone cannot restore.
 - `fromSeq` newer than `lastSeq + 1`: treated as `lastSeq + 1`.
 
 A client sees no gaps or duplicates within one attachment. This is the hook
@@ -252,12 +305,12 @@ passphrase.
 | Attacker | Can | Protection |
 | --- | --- | --- |
 | Passive network observer on the LAN | Read all traffic | Noise encryption; forward secrecy from `ee` and `se`. Recording traffic and later stealing the host or device static key does not decrypt past sessions. |
-| Active network attacker (ARP or DNS spoofing, rogue Wi-Fi) | Modify, drop, replay, inject, impersonate either side | The phone pins the host static key from the QR code, so an impostor host fails message 2 (`host_auth_failed`). The host only accepts device keys it paired, so an impostor phone gets `unknown_device`. Transport messages use counter nonces, so replayed, reordered, or modified frames fail decryption and end the connection. |
+| Active network attacker (ARP or DNS spoofing, rogue Wi-Fi) | Modify, drop, replay, inject, impersonate either side | The phone pins the host static key from the QR code, so an impostor host fails message 2 (`host_auth_failed`). The host only accepts device keys it paired, so an impostor phone gets `unknown_device`. Transport messages use counter nonces, so replayed, reordered, or modified frames fail decryption and end the connection. Close codes are not authenticated, so the phone never gives up on a host because of one; it only stops on a refusal sent inside the channel. |
 | Someone who photographs the QR code after the user paired | Use the token | Tokens are single-use and consumed before message 2. |
-| Someone who photographs the QR code before the user pairs | Pair their own device | Mitigated only by the 5-minute expiry and `sotdae-host pair` printing the paired device's name; check `sotdae-host devices list` and revoke unknown devices. Do not show the QR code in screen shares. |
-| Attacker replaying a captured message 1 | Re-send a pairing attempt or a connection | A pairing token is already consumed, so the host answers `pairing_invalid`. For `connect`, the host answers message 2, which only the holder of the device's ephemeral secret can decrypt, and does nothing else until it receives a valid `hello` transport message. |
+| Someone who photographs the QR code before the user pairs | Pair their own device | Mitigated only by the 5-minute expiry and by `sotdae-host pair` printing the paired device's name and id. Compare that id with the device id the app shows on its pair screen; names are restricted to printable characters and escaped on output, but anyone can pick any name. Check `sotdae-host devices list` and revoke unknown devices. Do not show the QR code in screen shares. |
+| Attacker replaying a captured message 1 | Re-send a pairing attempt or a connection | A pairing token is already consumed, so the host answers `pairing_invalid`. For `connect`, the host answers message 2, which only the holder of the device's ephemeral secret can decrypt, and does nothing else until it receives a valid `hello` transport message: any other frame closes the connection with 4000, and the device's last-seen time does not change. |
 | Attacker guessing tokens | Brute force | 256-bit tokens, checked inside the encrypted message 1, so nothing can be guessed offline. |
-| Lost or stolen phone | Use the stored device key | `sotdae-host devices revoke <id>` removes the key and closes its live connections (4009). The device key is in the OS secure store. |
+| Lost or stolen phone | Use the stored device key | `sotdae-host devices revoke <id>` asks the running daemon to remove the key and close its live connections (encrypted `revoked` error, then 4009) in one step. The device key is in the OS secure store. |
 | Web page in a browser on the LAN or the host | Open a WebSocket to the host port | Cannot complete the handshake without a paired device key. |
 | Other local users on the host | Read state files, use the control socket | State directory 0700, files 0600, control socket inside it. |
 
@@ -265,8 +318,9 @@ passphrase.
 
 - A compromised host account or a compromised phone OS. Either one already
   has what Sotdae protects.
-- Denial of service on the LAN. The host limits pending handshakes and frame
-  sizes but cannot stop a flood.
+- Denial of service on the LAN. The host limits pending handshakes per
+  address and in total, and frame sizes, so one idle peer cannot lock out the
+  paired phone, but it cannot stop a flood from many addresses.
 - Traffic analysis: connection timing and message sizes are visible.
 - Identity hiding for the device: IK encrypts the device's static key to the
   host's key, but an attacker who later steals the host secret key can learn
@@ -277,5 +331,6 @@ passphrase.
 ### Logging
 
 Neither side logs keys, tokens, pairing URIs, input, or output. The host logs
-device names, device key fingerprints, addresses, and session lifecycle
-events.
+device names (escaped), device key fingerprints, addresses, and session
+lifecycle events; for a session started from an argv it logs the program
+name and the argument count, not the arguments.

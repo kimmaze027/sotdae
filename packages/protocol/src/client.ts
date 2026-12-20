@@ -46,11 +46,11 @@ export type ConnectFailure =
   /** Could not reach the host, or the connection dropped during setup. */
   | 'network'
   | 'timeout'
-  /** The host could not read our handshake: the stored host key is wrong. */
+  /** The peer closed with 4001: it could not read our handshake (wrong host key, or not our host). */
   | 'handshake_failed'
   /** The peer did not prove it holds the host key we paired with. */
   | 'host_auth_failed'
-  /** The host refused this device (not paired, revoked, or a bad pairing code). */
+  /** The host refused this device (not paired, revoked, or a bad pairing code). Always authenticated. */
   | 'rejected'
   | 'unsupported_version'
   | 'protocol';
@@ -59,11 +59,24 @@ export class ConnectError extends Error {
   override name = 'ConnectError';
   readonly failure: ConnectFailure;
   readonly rejectReason: RejectReason | undefined;
+  /**
+   * True when the host proved inside the Noise channel that it sent this
+   * failure: an `ok: false` message 2, or an encrypted `error` before
+   * `welcome`. Anything else (close codes, undecryptable answers, timeouts)
+   * may come from whoever answered the address, so only an authenticated
+   * failure should stop a client from retrying.
+   */
+  readonly authenticated: boolean;
 
-  constructor(failure: ConnectFailure, message: string, rejectReason?: RejectReason) {
+  constructor(
+    failure: ConnectFailure,
+    message: string,
+    options: { rejectReason?: RejectReason; authenticated?: boolean } = {},
+  ) {
     super(message);
     this.failure = failure;
-    this.rejectReason = rejectReason;
+    this.rejectReason = options.rejectReason;
+    this.authenticated = options.authenticated ?? false;
   }
 }
 
@@ -93,10 +106,13 @@ export interface ConnectOptions {
 }
 
 export interface CloseInfo {
+  /** WebSocket close code. Not authenticated; see CloseCode. */
   code: number;
   reason: string;
   /** Set when the client closed the connection because of a local error. */
   error?: Error;
+  /** The last connection-level `error` the host sent inside the channel (e.g. `revoked`). */
+  hostError?: { code: ErrorCode; message: string };
 }
 
 export type ClientEvent =
@@ -121,19 +137,22 @@ function toBytes(data: unknown): Uint8Array | null {
   return null;
 }
 
+/**
+ * Describes a close before `welcome`. Close frames are unauthenticated, so
+ * none of these is final: the real host sends its refusals inside the channel
+ * first, and a bare close code may come from another machine at that address.
+ */
 function closeFailure(code: number): ConnectError {
   switch (code) {
     case CloseCode.handshakeFailed:
-      return new ConnectError('handshake_failed', 'The host could not read the handshake. The pairing may be out of date.');
-    case CloseCode.unsupportedVersion:
-      return new ConnectError('unsupported_version', 'The host speaks an incompatible protocol version.');
+      return new ConnectError(
+        'handshake_failed',
+        'The computer at this address could not read the handshake. It may be another computer, or the pairing may be out of date.',
+      );
     case CloseCode.handshakeTimeout:
       return new ConnectError('timeout', 'The host timed out the handshake.');
     case CloseCode.busy:
       return new ConnectError('network', 'The host is busy. Try again.');
-    case CloseCode.notAuthorized:
-    case CloseCode.revoked:
-      return new ConnectError('rejected', 'The host refused this device.');
     default:
       return new ConnectError('network', `Connection closed (code ${code}).`);
   }
@@ -150,6 +169,7 @@ export class SotdaeClient {
   private readonly closeListeners = new Set<(info: CloseInfo) => void>();
   private nextId = 1;
   private closed: CloseInfo | null = null;
+  private hostError: CloseInfo['hostError'];
 
   private constructor(
     socket: SocketLike,
@@ -181,6 +201,17 @@ export class SotdaeClient {
         remoteStaticKey: options.hostPublicKey,
       });
 
+      let message1: Uint8Array;
+      try {
+        const payload: InitiatorPayload = options.pairingToken
+          ? { kind: 'pair', deviceName: options.deviceName, token: toBase64Url(options.pairingToken) }
+          : { kind: 'connect', deviceName: options.deviceName };
+        message1 = frameHandshake(initiator.writeMessage1(encodePayload(initiatorPayloadSchema, payload)));
+      } catch (error) {
+        reject(new ConnectError('protocol', `Invalid handshake: ${error instanceof Error ? error.message : String(error)}`));
+        return;
+      }
+
       const fail = (error: ConnectError, closeCode: number = CloseCode.normal) => {
         if (settled) return;
         settled = true;
@@ -208,12 +239,7 @@ export class SotdaeClient {
       }
       socket.binaryType = 'arraybuffer';
 
-      socket.onopen = () => {
-        const payload: InitiatorPayload = options.pairingToken
-          ? { kind: 'pair', deviceName: options.deviceName, token: toBase64Url(options.pairingToken) }
-          : { kind: 'connect', deviceName: options.deviceName };
-        socket.send(frameHandshake(initiator.writeMessage1(encodePayload(initiatorPayloadSchema, payload))));
-      };
+      socket.onopen = () => socket.send(message1);
 
       socket.onmessage = (event) => {
         const bytes = toBytes(event.data);
@@ -223,7 +249,9 @@ export class SotdaeClient {
             const result = initiator.readMessage2(unframeHandshake(bytes));
             const answer = decodePayload(responderPayloadSchema, result.payload);
             if (!answer.ok) {
-              return fail(new ConnectError('rejected', rejectMessage(answer.reason), answer.reason));
+              return fail(
+                new ConnectError('rejected', rejectMessage(answer.reason), { rejectReason: answer.reason, authenticated: true }),
+              );
             }
             transport = result.session;
             host = answer.host;
@@ -235,13 +263,26 @@ export class SotdaeClient {
             socket.send(transport.encrypt(encodeClientMessage(hello)));
             return;
           }
+          // From here on every message is authenticated by the Noise channel.
           const message = decodeServerMessage(transport.decrypt(bytes));
           if (message.t === 'welcome' && host) {
+            if (!SUPPORTED_PROTOCOL_VERSIONS.includes(message.version)) {
+              return fail(
+                new ConnectError('unsupported_version', `The host chose protocol version ${message.version}, which was not offered.`, {
+                  authenticated: true,
+                }),
+                CloseCode.protocolError,
+              );
+            }
             settled = true;
             clearTimeout(timer);
             resolve(new SotdaeClient(socket, transport, message, host, options.requestTimeoutMs ?? 15_000));
           } else if (message.t === 'error' && message.code === 'unsupported_version') {
-            fail(new ConnectError('unsupported_version', message.message));
+            fail(new ConnectError('unsupported_version', message.message, { authenticated: true }));
+          } else if (message.t === 'error' && message.code === 'revoked') {
+            fail(
+              new ConnectError('rejected', rejectMessage('unknown_device'), { rejectReason: 'unknown_device', authenticated: true }),
+            );
           } else {
             fail(new ConnectError('protocol', `Unexpected ${message.t} before welcome.`), CloseCode.protocolError);
           }
@@ -390,6 +431,10 @@ export class SotdaeClient {
     }
 
     if (message.t === 'output' || message.t === 'exit') return this.emit(message);
+    if (message.t === 'error' && message.id === undefined) {
+      this.hostError = { code: message.code, message: message.message };
+      return;
+    }
     if (message.t === 'sessions' && message.id === undefined) {
       return this.emit({ t: 'sessions', sessions: message.sessions });
     }
@@ -410,14 +455,15 @@ export class SotdaeClient {
 
   private finish(info: CloseInfo): void {
     if (this.closed) return;
-    this.closed = info;
+    const closed = this.hostError ? { ...info, hostError: this.hostError } : info;
+    this.closed = closed;
     this.socket.onmessage = this.socket.onclose = null;
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(new RequestError('closed', 'The connection closed.'));
     }
     this.pending.clear();
-    for (const listener of this.closeListeners) listener(info);
+    for (const listener of this.closeListeners) listener(closed);
     this.closeListeners.clear();
   }
 }
