@@ -74,6 +74,7 @@ function HostRow(props: {
           {props.host.name}
         </Text>
       </View>
+      <Text style={common.muted}>host id {props.host.id}</Text>
       <Text style={common.muted}>{status.text}</Text>
       {state.status === 'failed' || state.status === 'waiting' ? (
         <Pressable onPress={() => props.connection?.retry()} hitSlop={8} accessibilityRole="button">

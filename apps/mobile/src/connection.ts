@@ -7,6 +7,7 @@ import Constants from 'expo-constants';
 import {
   ConnectError,
   SotdaeClient,
+  cleanName,
   fromBase64,
   toBase64,
   type ConnectFailure,
@@ -15,7 +16,8 @@ import {
   type SessionInfo,
   type SocketLike,
 } from '@sotdae/protocol';
-import { getDeviceKey, isStorableHostId, loadHosts, removeHost, saveHost, type StoredHost } from './storage';
+import { conflictingHost, isFatal, moreSpecific, verifiedHostId } from './hostPolicy';
+import { getDeviceKey, loadHosts, removeHost, saveHost, type StoredHost } from './storage';
 
 const APP_VERSION: string = Constants.expoConfig?.version ?? '0.0.0';
 const CLIENT = { name: `sotdae-${Platform.OS}`, version: APP_VERSION };
@@ -27,29 +29,14 @@ const PING_TIMEOUT_MS = 8_000;
 const MAX_BACKOFF_MS = 30_000;
 
 export function deviceName(): string {
-  return (Constants.deviceName ?? (Platform.OS === 'ios' ? 'iPhone' : 'Android phone')).slice(0, 64);
+  // The protocol accepts printable names only; the system name could hold anything.
+  return cleanName(Constants.deviceName ?? '', 64, Platform.OS === 'ios' ? 'iPhone' : 'Android phone');
 }
 
 function socketUrl(address: string, port: number): string {
   // IPv6 literals need brackets, and a zone id's % must be escaped.
   const host = address.includes(':') ? `[${address.replace('%', '%25')}]` : address;
   return `ws://${host}:${port}`;
-}
-
-// Failures that say something about the host, ranked above "unreachable".
-const FAILURE_RANK: Record<ConnectFailure, number> = {
-  network: 0,
-  timeout: 1,
-  protocol: 2,
-  unsupported_version: 3,
-  handshake_failed: 4,
-  host_auth_failed: 5,
-  rejected: 6,
-};
-
-/** Failures that retrying cannot fix: the user has to act. */
-export function isFatal(failure: ConnectFailure): boolean {
-  return FAILURE_RANK[failure] >= FAILURE_RANK.unsupported_version;
 }
 
 /**
@@ -95,7 +82,7 @@ export function connectAny(options: {
           (error: unknown) => {
             const connectError =
               error instanceof ConnectError ? error : new ConnectError('network', String(error));
-            if (!best || FAILURE_RANK[connectError.failure] > FAILURE_RANK[best.failure]) best = connectError;
+            best = moreSpecific(best, connectError);
             failed += 1;
             if (!done && failed === options.addresses.length) {
               done = true;
@@ -199,7 +186,7 @@ export class HostConnection {
     } catch (error) {
       if (generation !== this.generation) return;
       const connectError = error instanceof ConnectError ? error : new ConnectError('network', String(error));
-      if (isFatal(connectError.failure)) {
+      if (isFatal(connectError)) {
         this.setState({ status: 'failed', error: connectError.message, failure: connectError.failure });
         return;
       }
@@ -315,11 +302,16 @@ class HostRegistry {
     return this.connections.get(hostId);
   }
 
-  /** Pairs with the host in a scanned offer and starts using the connection. */
+  /** A paired host that pairing with `offer` would shadow; see hostPolicy. */
+  conflictFor(offer: PairingOffer): StoredHost | undefined {
+    return conflictingHost(this.hosts, offer);
+  }
+
+  /**
+   * Pairs with the host in a scanned offer and starts using the connection.
+   * Expiry is the host's call: the phone's clock may differ from the host's.
+   */
   async pair(offer: PairingOffer): Promise<StoredHost> {
-    if (offer.expiresAt <= Date.now()) {
-      throw new ConnectError('rejected', 'The pairing code expired. Run `sotdae-host pair` for a new one.');
-    }
     const { client, address } = await connectAny({
       addresses: offer.addresses,
       port: offer.port,
@@ -327,12 +319,15 @@ class HostRegistry {
       deviceKey: await getDeviceKey(),
       pairingToken: offer.token,
     });
-    if (!isStorableHostId(client.host.id)) {
+    let id: string;
+    try {
+      id = verifiedHostId(offer.hostPublicKey, client.host.id);
+    } catch (error) {
       client.close();
-      throw new ConnectError('protocol', 'The host sent an invalid id.');
+      throw error;
     }
     const host: StoredHost = {
-      id: client.host.id,
+      id,
       name: client.host.name || offer.hostName,
       addresses: [address, ...offer.addresses.filter((a) => a !== address)],
       port: offer.port,

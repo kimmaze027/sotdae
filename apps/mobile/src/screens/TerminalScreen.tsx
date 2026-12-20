@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, KeyboardAvoidingView, Pressable, ScrollView, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { RequestError, fromBase64, type SessionInfo } from '@sotdae/protocol';
+import { RequestError, fromBase64, type SessionInfo, type SotdaeClient } from '@sotdae/protocol';
 import { hosts } from '../connection';
 import { TerminalView, type ExtraKey, type TerminalHandle } from '../terminal/TerminalView';
 import { colors, common, describeConnection, useConnectionState, useNow, useSessions } from '../ui';
@@ -18,6 +18,16 @@ const KEYS: { label: string; key: ExtraKey; a11y: string }[] = [
   { label: 'PgUp', key: 'pageup', a11y: 'Page up' },
   { label: 'PgDn', key: 'pagedown', a11y: 'Page down' },
 ];
+
+/** Sends a resize; the connection may have closed under us, which the status line reports. */
+function resizeSession(client: SotdaeClient, sessionId: string, cols: number, rows: number): void {
+  const clamp = (n: number) => Math.min(1000, Math.max(1, Math.round(n)));
+  try {
+    client.resize(sessionId, clamp(cols), clamp(rows));
+  } catch {
+    // Closed: the next attach sends the size again.
+  }
+}
 
 export function TerminalScreen(props: { hostId: string; sessionId: string; onBack: () => void }) {
   const connection = hosts.connection(props.hostId);
@@ -55,11 +65,14 @@ export function TerminalScreen(props: { hostId: string; sessionId: string; onBac
         if (!active) return;
         attachedClient.current = client;
         setAttachError(null);
-        if (reply.truncated && lastSeq.current > 0) {
-          terminal.current?.notice('Some output was missed while disconnected');
+        if (reply.truncated) {
+          // The dropped output may have switched terminal modes that the
+          // replay cannot restore, so start from a clean screen.
+          terminal.current?.reset();
+          if (lastSeq.current > 0) terminal.current?.notice('Some output was missed while disconnected');
         }
         if (size.current && reply.session.state === 'running') {
-          client.resize(props.sessionId, size.current.cols, size.current.rows);
+          resizeSession(client, props.sessionId, size.current.cols, size.current.rows);
         }
       },
       (error: unknown) => {
@@ -87,7 +100,7 @@ export function TerminalScreen(props: { hostId: string; sessionId: string; onBac
   const onResize = useCallback(
     (cols: number, rows: number) => {
       size.current = { cols, rows };
-      if (client && attachedClient.current === client && !exited) client.resize(props.sessionId, cols, rows);
+      if (client && attachedClient.current === client && !exited) resizeSession(client, props.sessionId, cols, rows);
     },
     [client, exited, props.sessionId],
   );

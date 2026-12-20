@@ -14,6 +14,8 @@
     scrollback: 5000,
     allowProposedApi: false,
     macOptionIsMeta: true,
+    // Links in terminal output (OSC 8) never open anything.
+    linkHandler: { activate: function () {} },
     theme: { background: '#0E1424', foreground: '#E6E9F0', cursor: '#F2B84B', selectionBackground: '#3A4A70' },
   });
   var fit = new FitAddon.FitAddon();

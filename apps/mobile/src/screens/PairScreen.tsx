@@ -1,10 +1,12 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Clipboard from 'expo-clipboard';
-import { PairingUriError, decodePairingUri, type PairingOffer } from '@sotdae/protocol';
+import { PairingUriError, decodePairingUri, fingerprint, type PairingOffer } from '@sotdae/protocol';
 import { hosts } from '../connection';
+import { hostIdFor } from '../hostPolicy';
+import { getDeviceKey } from '../storage';
 import { colors, common, useNow } from '../ui';
 
 type Status = { kind: 'idle' } | { kind: 'pairing'; hostName: string } | { kind: 'error'; message: string };
@@ -22,7 +24,8 @@ const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1
 /**
  * Pairs with a computer from its QR code. A code that arrives as a link (the
  * system camera, or another app) is only shown for confirmation: opening a
- * link must never pair the phone by itself.
+ * link must never pair the phone by itself. A scanned or pasted code pairs at
+ * once, unless it would replace a paired computer with a different key.
  */
 export function PairScreen(props: { initialUri?: string; onPaired: (hostId: string) => void; onCancel: () => void }) {
   const [permission, requestPermission] = useCameraPermissions();
@@ -34,13 +37,31 @@ export function PairScreen(props: { initialUri?: string; onPaired: (hostId: stri
   const lastScanned = useRef<string | null>(null);
   const now = useNow();
   const linkedOffer = useMemo(() => (linked ? parse(linked) : null), [linked]);
+  const conflict = linkedOffer && 'offer' in linkedOffer ? hosts.conflictFor(linkedOffer.offer) : undefined;
+  // Shown so the user can compare it with the device id `sotdae-host pair` prints.
+  const [deviceId, setDeviceId] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    getDeviceKey().then(
+      (key) => active && setDeviceId(fingerprint(key.publicKey)),
+      () => {},
+    );
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const pair = useCallback(
-    async (text: string) => {
+    async (text: string, confirmed: boolean) => {
       if (busy.current) return;
       const parsed = parse(text);
       if ('error' in parsed) {
         setStatus({ kind: 'error', message: parsed.error });
+        return;
+      }
+      if (!confirmed && hosts.conflictFor(parsed.offer)) {
+        setStatus({ kind: 'idle' });
+        setLinked(text);
         return;
       }
       busy.current = true;
@@ -73,14 +94,21 @@ export function PairScreen(props: { initialUri?: string; onPaired: (hostId: stri
             {'offer' in linkedOffer ? (
               <>
                 <Text style={[common.body, { fontWeight: '600' }]}>Pair with {linkedOffer.offer.hostName}?</Text>
+                <Text style={common.muted}>host id {hostIdFor(linkedOffer.offer.hostPublicKey)}</Text>
                 <Text style={common.muted}>
                   {linkedOffer.offer.addresses.join(', ')} · port {linkedOffer.offer.port}
                 </Text>
                 <Text style={common.muted}>
                   {linkedOffer.offer.expiresAt > now
                     ? `Code valid for ${Math.ceil((linkedOffer.offer.expiresAt - now) / 1000)} s.`
-                    : 'This code has expired.'}
+                    : 'This code may have expired; the computer will tell.'}
                 </Text>
+                {conflict ? (
+                  <Text style={common.error}>
+                    This replaces {conflict.name} (host id {conflict.id}), which you paired with a different key. Compare the
+                    host id with what `sotdae-host pair` prints.
+                  </Text>
+                ) : null}
                 <Text style={common.muted}>
                   Pair only with a computer you control: it will be able to show you anything, and you will type into it.
                 </Text>
@@ -88,7 +116,7 @@ export function PairScreen(props: { initialUri?: string; onPaired: (hostId: stri
                   <Pressable
                     style={[common.button, { flex: 1 }]}
                     disabled={pairing}
-                    onPress={() => void pair(linked ?? '')}
+                    onPress={() => void pair(linked ?? '', true)}
                     accessibilityRole="button"
                   >
                     <Text style={common.buttonText}>Pair</Text>
@@ -117,7 +145,7 @@ export function PairScreen(props: { initialUri?: string; onPaired: (hostId: stri
                 onBarcodeScanned={(result) => {
                   if (result.data === lastScanned.current) return;
                   lastScanned.current = result.data;
-                  void pair(result.data);
+                  void pair(result.data, false);
                 }}
               />
             )
@@ -177,12 +205,17 @@ export function PairScreen(props: { initialUri?: string; onPaired: (hostId: stri
           <Pressable
             style={[common.button, { flex: 1 }, pairing || pasted.trim() === '' ? { opacity: 0.5 } : null]}
             disabled={pairing || pasted.trim() === ''}
-            onPress={() => void pair(pasted)}
+            onPress={() => void pair(pasted, false)}
             accessibilityRole="button"
           >
             <Text style={common.buttonText}>Pair</Text>
           </Pressable>
         </View>
+        {deviceId ? (
+          <Text style={common.muted}>
+            This phone&apos;s device id is {deviceId}. After pairing, `sotdae-host pair` prints the same id.
+          </Text>
+        ) : null}
       </ScrollView>
     </SafeAreaView>
   );
