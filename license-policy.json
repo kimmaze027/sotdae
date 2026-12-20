@@ -51,5 +51,25 @@
       "reason": "CSS transformer required by Expo's Metro bundler config (expo -> @expo/cli -> @expo/metro-config). It runs only at build time on the developer or CI machine, is used unmodified, and is not part of the app bundle. MPL-2.0 is file-level copyleft and allows this use.",
       "requestedIn": "https://github.com/kimmaze027/sotdae/pull/1"
     }
+  ],
+  "dependencyReviewOverrides": [
+    {
+      "packages": ["big-integer"],
+      "declared": "Unlicense",
+      "detected": "LicenseRef-scancode-public-domain AND Unlicense",
+      "reason": "The scanner reads the Unlicense's public-domain dedication as a second license."
+    },
+    {
+      "packages": ["unicode-match-property-value-ecmascript", "xmlbuilder"],
+      "declared": "MIT",
+      "detected": "LicenseRef-scancode-unicode AND MIT",
+      "reason": "The scanner flags Unicode character data or ranges in the code; the Unicode data license is permissive and the package is MIT."
+    },
+    {
+      "packages": ["uri-js"],
+      "declared": "BSD-2-Clause",
+      "detected": "BSD-2-Clause AND BSD-2-Clause-Views",
+      "reason": "The LICENSE file is BSD-2-Clause with the FreeBSD 'views and conclusions' sentence, which adds no obligation."
+    }
   ]
 }
