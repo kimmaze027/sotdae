@@ -151,27 +151,29 @@ export function ChatScreen(props: {
       ) : null}
       {attachError ? <Text style={[common.error, { padding: 12 }]}>{attachError}</Text> : null}
       <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding">
-        <FlatList
-          inverted
-          data={data}
-          keyExtractor={(item) => item.key}
-          renderItem={renderItem}
-          style={{ flex: 1, width: '100%', maxWidth: MAX_CONTENT_WIDTH, alignSelf: 'center' }}
-          contentContainerStyle={{ padding: 12, gap: 12 }}
-          keyboardShouldPersistTaps="handled"
-          initialNumToRender={12}
-          windowSize={9}
-          ListEmptyComponent={
-            // An inverted list shows its empty component upside down; turn it back.
-            <View style={{ transform: [{ scaleY: -1 }], padding: 24 }}>
-              {client && !attachError ? (
-                <Text style={[common.muted, { textAlign: 'center' }]}>
-                  {agent?.state === 'ready' ? 'Nothing here yet. Send a prompt to start.' : 'Waiting for the agent…'}
-                </Text>
-              ) : null}
-            </View>
-          }
-        />
+        {data.length === 0 ? (
+          // Outside the inverted list: the inversion is platform specific
+          // (Android flips both axes), so content inside it would be mirrored.
+          <View style={{ flex: 1, justifyContent: 'flex-end', padding: 24 }}>
+            {client && !attachError ? (
+              <Text style={[common.muted, { textAlign: 'center' }]}>
+                {agent?.state === 'ready' ? 'Nothing here yet. Send a prompt to start.' : 'Waiting for the agent…'}
+              </Text>
+            ) : null}
+          </View>
+        ) : (
+          <FlatList
+            inverted
+            data={data}
+            keyExtractor={(item) => item.key}
+            renderItem={renderItem}
+            style={{ flex: 1, width: '100%', maxWidth: MAX_CONTENT_WIDTH, alignSelf: 'center' }}
+            contentContainerStyle={{ padding: 12, gap: 12 }}
+            keyboardShouldPersistTaps="handled"
+            initialNumToRender={12}
+            windowSize={9}
+          />
+        )}
         <View
           style={{
             borderTopWidth: 1,
