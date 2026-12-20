@@ -2,8 +2,10 @@
 
 Sotdae has three parts: a daemon on each computer that runs agent CLIs in
 pseudo-terminals, a phone app, and a wire protocol between them. M1 connects
-them directly over the LAN; M4 adds an optional relay that only forwards
-encrypted frames.
+them directly over the LAN. M2 adds adapters that read each agent CLI's
+documented interfaces, so the phone shows a session as a chat with tool
+calls, diffs, and approvals, and push notifications when an agent needs the
+user. M4 adds an optional relay that only forwards encrypted frames.
 
 ```mermaid
 flowchart LR
@@ -11,21 +13,30 @@ flowchart LR
     CLI["sotdae-host CLI<br/>pair, devices, status"]
     Daemon["sotdae-host daemon"]
     PTY1["PTY: claude"]
-    PTY2["PTY: codex"]
+    PTY2["PTY: codex --remote"]
     PTY3["PTY: bash"]
-    State[("state dir, 0700<br/>host key, devices")]
+    AppServer["codex app-server"]
+    State[("state dir, 0700<br/>host key, devices, push")]
     CLI -- "Unix control socket" --> Daemon
     Daemon --> PTY1 & PTY2 & PTY3
+    PTY1 -- "HTTP hooks, 127.0.0.1" --> Daemon
+    PTY2 <-- "Unix socket bridge" --> Daemon
+    Daemon <-- "stdio JSON-RPC" --> AppServer
     Daemon --- State
   end
   subgraph Phone
     App["Sotdae app"]
-    Store[("OS secure store<br/>device key, hosts")]
+    Store[("OS secure store<br/>device key, hosts, mutes")]
     Term["xterm.js WebView"]
+    Chat["chat view"]
     App --- Store
     App <--> Term
+    App --- Chat
   end
+  Push["Expo push service<br/>then FCM or APNs"]
   App <== "WebSocket, Noise IK encrypted" ==> Daemon
+  Daemon -. "event type, opaque ids" .-> Push
+  Push -.-> App
 ```
 
 ## Components
@@ -42,6 +53,8 @@ under Node.js and Hermes alike.
   (pairing token or reconnect, accept or reject).
 - `messages.ts`: zod schemas for every application message, version
   negotiation, and the error codes.
+- `agent.ts`: the version 2 agent events (messages, tool calls, diffs,
+  approvals, turns, errors) and their limits.
 - `client.ts`: `SotdaeClient`, used by the app and by the host's integration
   tests: connect, handshake, hello, typed requests, stream events.
 - `pairing.ts`: the `sotdae://pair?…` URI in the QR code.
@@ -55,7 +68,15 @@ A Node.js CLI that runs its TypeScript sources directly.
 - `daemon.ts` wires the parts together and owns the state directory.
 - `sessions.ts`: one `node-pty` pseudo-terminal per session. Sessions outlive
   phone connections. Each session numbers its stream messages and keeps the
-  newest 256 KiB for replay.
+  newest 256 KiB of terminal output and, apart from it, the newest 1 MiB of
+  agent events for replay.
+- `agents/`: the adapter contract and one adapter each for Claude Code
+  (HTTP hooks) and Codex (app server and remote terminal interface); see
+  [adapters.md](adapters.md). `approvals.ts` makes the phone and the
+  terminal answer the same approval, first answer wins.
+- `push.ts`: each paired phone's push token and mutes, and the notifier that
+  sends "approval needed" and "turn finished/failed" through the Expo push
+  service to phones that are not connected; see [privacy.md](privacy.md).
 - `server.ts`: WebSocket server, Noise responder, device check, version
   negotiation, and request dispatch. Limits pending handshakes, frame size,
   handshake time, and per-client send buffering.
@@ -80,9 +101,17 @@ Expo app (development build; see [apps/mobile/README.md](../apps/mobile/README.m
   trip), waiting to retry (with the reason), failed (needs the user), or
   paused (app in background).
 - Screens: computers, pair (camera, paste, or deep link with confirmation),
-  sessions with presets, and terminal.
+  sessions with presets, terminal, chat, and diff. An agent session opens in
+  the chat; the header switches to its terminal and back.
 - `terminal/`: xterm.js in a WebView. The page is generated at install time,
   loads nothing from the network, and blocks navigation.
+- `chat/`: a pure reducer from agent events to conversation items, a store per
+  session that resumes from the last event shown, a unified-diff parser, a
+  small line highlighter, and the item components. The list is virtualized,
+  so long conversations and large diffs stay responsive.
+- `notifications.ts`, `pushPrefs.ts`: permission, the Expo push token, mutes
+  per host and per session, and opening the session a tapped notification
+  names.
 
 ## Data flow
 
@@ -109,6 +138,26 @@ A session:
 4. On reconnect the app attaches again from the last sequence number it
    showed, so nothing is drawn twice and gaps are reported.
 
+An agent session (version 2):
+
+1. The preset carries `agent`. The adapter adds documented settings to the
+   CLI's command line (Claude Code: hook settings pointing at the daemon;
+   Codex: `--remote` to a socket the daemon bridges to its own
+   `codex app-server`). The CLI still runs in the PTY.
+2. The adapter turns hook events or app server messages into agent events.
+   The session numbers them with the same counter as terminal output.
+3. The chat attaches with `streams: ["agent"]`, the terminal view with the
+   default `["terminal"]`; both can be open at once.
+4. An approval goes to the phone as an `approval` event while the agent's own
+   prompt stays in the terminal. The first answer wins: a phone's answer goes
+   back through the same documented interface (the held hook response, or
+   the app server request's response), and `approval_resolved` closes the
+   card everywhere.
+5. When an approval waits, or a turn ends, and a paired phone with push on is
+   not connected, the host waits 3 seconds and then sends a notification
+   with only the event type and opaque ids. Tapping it opens the chat, which
+   fetches the content over the encrypted channel.
+
 ## Trust boundaries
 
 | Boundary | What crosses it | Protection |
@@ -116,9 +165,10 @@ A session:
 | LAN (phone ↔ host) | Everything | Noise IK: mutual authentication by static keys, forward secrecy per connection, ChaCha20-Poly1305 per frame. The host key is pinned at pairing from the QR code, and the phone derives the host id from it. WebSocket close codes are not authenticated, so the phone stops retrying only on a refusal sent inside the channel. Unauthenticated connections are limited per address and in total. |
 | Pairing QR code | Host key, one-time token | Short expiry, single use, shown only on the host's own terminal. Whoever scans it in time pairs. `pair` prints the new device's name and id; compare the id with the one the app shows. Names are printable text only and escaped on output. |
 | Host user account ↔ daemon | `pair`, `revoke`, `status` | Unix socket inside the 0700 state directory: only the same user. |
-| Daemon ↔ agent CLIs | Terminal bytes | The CLIs run unmodified, as the user, with the user's own login. Sotdae never reads their credentials or calls their APIs. |
+| Daemon ↔ agent CLIs | Terminal bytes; hook events and responses (Claude Code); app server JSON-RPC (Codex) | The CLIs run unmodified, as the user, with the user's own login, through documented interfaces only. Sotdae never reads their credentials or calls their APIs. The hook endpoint listens on 127.0.0.1 and needs a per-session token; the Codex bridge socket is in a 0700 directory. |
+| Host → push services | Event type, host id, session id, push token | Expo, then FCM or APNs. No content, names, or paths; see [privacy.md](privacy.md). |
 | App ↔ WebView | Output in, keystrokes out | Output is untrusted terminal data rendered by xterm.js; the page cannot navigate or load anything; the app accepts only well-formed input, resize, and ctrl messages from it. |
-| Phone storage | Device key, host keys | OS secure store, this device only, after first unlock, not in backups. |
+| Phone storage | Device key, host keys, notification mutes | OS secure store, this device only, after first unlock, not in backups. Conversations stay in memory. |
 
 A paired device can type into any session, which is the same as a shell as
 the host user. Pairing is therefore treated as granting the host user's
@@ -127,11 +177,14 @@ shell, like an SSH key without a passphrase: revoke lost phones with
 
 ## How later milestones fit
 
-- **M2 (agent-aware UI, approvals, push)** adds message types next to the
-  terminal stream, negotiated through the protocol version in `hello`. The
-  terminal stream stays the source of truth.
+- **M2 (agent-aware UI, approvals, push)** adds agent events next to the
+  terminal stream as protocol version 2, negotiated in `hello`; version 1
+  phones keep working against a version 2 host. The terminal stays available
+  for every session.
 - **M3 (resilient sessions)** builds on the per-session sequence numbers and
-  `attach` with `fromSeq`, which M1 already implements over a bounded buffer.
+  `attach` with `fromSeq`, which M1 implements over bounded buffers and M2
+  extends to agent events. A persistent buffer can replace them without
+  changing the messages.
 - **M4 (relay)** forwards the same WebSocket frames. The Noise channel is end
   to end between phone and host, so a relay sees only ciphertext and
   connection metadata.
@@ -145,3 +198,6 @@ shell, like an SSH key without a passphrase: revoke lost phones with
 | Host on Windows | Not supported yet (see [apps/host/README.md](../apps/host/README.md)) |
 | App on Android | Development build, tested on an emulator |
 | App on iOS | Development build; needs Xcode to build |
+| Push notifications | Need an Expo project and the publisher's FCM and APNs credentials in the build; see [apps/mobile/README.md](../apps/mobile/README.md#push-notifications) |
+| Claude Code | 2.1.335 or later (hooks) |
+| Codex | Tested with 0.179.0 (app server and `--remote`) |
