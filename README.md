@@ -90,7 +90,7 @@ header switches to the raw terminal. What Sotdae sends where:
 
 <p>
   <img src="docs/images/m2-approval.png" alt="A Codex session in the chat view asking to approve a command" width="200">
-  <img src="docs/images/m2-chat.png" alt="The finished turn with a command, an approved file change, and the agent's reply" width="200">
+  <img src="docs/images/m2-chat.png" alt="The turn after a phone approval: the command ran and the file change shows as a diff" width="200">
   <img src="docs/images/m2-diff.png" alt="The diff of one changed file with syntax highlighting" width="200">
 </p>
 
