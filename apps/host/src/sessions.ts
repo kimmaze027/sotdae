@@ -4,12 +4,21 @@
 // keeps the most recent ones in a bounded buffer so a client can attach later
 // and replay from a sequence number.
 import { randomBytes } from 'node:crypto';
-import { accessSync, chmodSync, constants, existsSync, statSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { MAX_DATA_BYTES, type SessionInfo } from '@sotdae/protocol';
+import {
+  MAX_DATA_BYTES,
+  agentEventSchema,
+  utf8Encode,
+  type AgentEvent,
+  type AgentInfo,
+  type AgentKind,
+  type SessionInfo,
+} from '@sotdae/protocol';
 import { spawn as spawnNodePty } from 'node-pty';
+import type { AgentAdapter, AgentDriver, AgentHost, AgentLaunch, ProbeResult } from './agents/adapter.ts';
 import { silentLogger, type Logger } from './log.ts';
 import { findExecutable } from './presets.ts';
 
@@ -34,13 +43,22 @@ export type SpawnPty = (command: readonly string[], options: SpawnOptions) => Pt
 /** A stream message before encoding: raw bytes instead of base64. */
 export type StreamEvent =
   | { t: 'output'; sessionId: string; seq: number; data: Uint8Array }
-  | { t: 'exit'; sessionId: string; seq: number; exitCode: number | null; signal: number | null };
+  | { t: 'exit'; sessionId: string; seq: number; exitCode: number | null; signal: number | null }
+  | { t: 'agent'; sessionId: string; seq: number; event: AgentEvent };
+
+/** An adapter and the result of checking its CLI, done once at daemon start. */
+export interface AgentSetup {
+  adapter: AgentAdapter;
+  probe: ProbeResult;
+}
+
+type SessionErrorCode = 'not_found' | 'spawn_failed' | 'limit' | 'unsupported';
 
 export class SessionError extends Error {
   override name = 'SessionError';
-  readonly code: 'not_found' | 'spawn_failed' | 'limit';
+  readonly code: SessionErrorCode;
 
-  constructor(code: 'not_found' | 'spawn_failed' | 'limit', message: string) {
+  constructor(code: SessionErrorCode, message: string) {
     super(message);
     this.code = code;
   }
@@ -121,6 +139,8 @@ export interface SessionManagerOptions {
   killGraceMs?: number;
   /** Receives errors thrown by change and stream listeners. */
   log?: Logger;
+  /** Adapters for sessions created with `agent`. */
+  agents?: readonly AgentSetup[];
 }
 
 export const DEFAULT_BUFFER_BYTES = 256 * 1024;
@@ -197,7 +217,12 @@ class Session {
   readonly pty: PtyProcess;
   readonly listeners = new Set<Listener>();
   readonly buffer: StreamEvent[] = [];
+  /** What each buffered event counts against the byte limit, in the same order. */
+  private readonly costs: number[] = [];
   private bufferedBytes = 0;
+  agent: AgentInfo | undefined;
+  /** Carries out phone requests while the agent integration runs. */
+  driver: AgentDriver | undefined;
   private readonly limits: BufferLimits;
   private readonly log: Logger;
   /** Output read from the pty but not yet numbered and emitted. */
@@ -216,8 +241,12 @@ class Session {
     pty: PtyProcess;
     limits: BufferLimits;
     log: Logger;
+    agent?: AgentInfo;
+    driver?: AgentDriver;
   }) {
     this.id = init.id;
+    this.agent = init.agent;
+    this.driver = init.driver;
     this.title = displayText(init.title, MAX_TITLE);
     this.command = displayCommand(init.command);
     this.cwd = displayText(init.cwd, MAX_CWD, 'end');
@@ -240,6 +269,7 @@ class Session {
       state: this.state,
       exitCode: this.exitCode,
       lastSeq: this.lastSeq,
+      ...(this.agent ? { agent: { ...this.agent } } : {}),
     };
   }
 
@@ -268,12 +298,22 @@ class Session {
     }
   }
 
+  /** Numbers an agent event after any output read before it. */
+  emitAgent(event: AgentEvent): void {
+    if (this.state !== 'running') return;
+    this.flush();
+    this.emit({ t: 'agent', sessionId: this.id, seq: ++this.lastSeq, event });
+  }
+
   emit(event: StreamEvent): void {
+    const cost = eventCost(event);
     this.buffer.push(event);
-    this.bufferedBytes += eventCost(event);
+    this.costs.push(cost);
+    this.bufferedBytes += cost;
     // Keep at least the newest event, even if it alone exceeds the limit.
     while ((this.bufferedBytes > this.limits.bytes || this.buffer.length > this.limits.events) && this.buffer.length > 1) {
-      this.bufferedBytes -= eventCost(this.buffer.shift()!);
+      this.buffer.shift();
+      this.bufferedBytes -= this.costs.shift()!;
     }
     for (const listener of this.listeners) {
       try {
@@ -286,7 +326,15 @@ class Session {
 }
 
 function eventCost(event: StreamEvent): number {
-  return EVENT_OVERHEAD_BYTES + (event.t === 'output' ? event.data.length : 0);
+  switch (event.t) {
+    case 'output':
+      return EVENT_OVERHEAD_BYTES + event.data.length;
+    case 'agent':
+      // Text dominates an agent event; count its code units, the JSON is close.
+      return EVENT_OVERHEAD_BYTES + JSON.stringify(event.event).length;
+    case 'exit':
+      return EVENT_OVERHEAD_BYTES;
+  }
 }
 
 export interface Attachment {
@@ -308,6 +356,7 @@ export class SessionManager {
   private readonly maxSessions: number;
   private readonly killGraceMs: number;
   private readonly log: Logger;
+  private readonly agents: ReadonlyMap<AgentKind, AgentSetup>;
 
   constructor(options: SessionManagerOptions) {
     this.spawn = options.spawn ?? spawnPty;
@@ -321,6 +370,7 @@ export class SessionManager {
     this.maxSessions = options.maxSessions ?? 32;
     this.killGraceMs = options.killGraceMs ?? 3000;
     this.log = options.log ?? silentLogger;
+    this.agents = new Map((options.agents ?? []).map((setup) => [setup.adapter.kind, setup]));
   }
 
   list(): SessionInfo[] {
@@ -333,7 +383,12 @@ export class SessionManager {
     return () => this.changeListeners.delete(listener);
   }
 
-  create(options: { command: string[]; title: string; cwd?: string; cols: number; rows: number }): SessionInfo {
+  /**
+   * Starts a session. With `agent`, the command is that agent's CLI and runs
+   * with its adapter when the CLI passed the adapter's check; otherwise it
+   * runs as a plain terminal and the session says why.
+   */
+  create(options: { command: string[]; title: string; cwd?: string; cols: number; rows: number; agent?: AgentKind }): SessionInfo {
     if (this.sessions.size >= this.maxSessions) {
       // Make room by dropping the oldest finished session, if there is one.
       const oldestExited = [...this.sessions.values()].find((s) => s.state === 'exited');
@@ -349,14 +404,55 @@ export class SessionManager {
     if (!executable || !isExecutableFile(executable)) {
       throw new SessionError('spawn_failed', `Command not found: ${program}`);
     }
+    const id = randomBytes(9).toString('base64url');
+    // Adapter callbacks come from I/O, so they never run before `session` is set.
+    let session: Session | undefined;
+    let agent: AgentInfo | undefined;
+    let launch: AgentLaunch | undefined;
+    const setup = options.agent === undefined ? undefined : this.agents.get(options.agent);
+    if (options.agent !== undefined) {
+      const version = setup?.probe.version ?? null;
+      const problem = setup ? setup.probe.problem : 'This host has no adapter for this agent.';
+      agent = problem === undefined ? { kind: options.agent, version, state: 'starting' } : { kind: options.agent, version, state: 'unavailable', problem };
+    }
+    if (setup && agent?.state === 'starting') {
+      const host: AgentHost = {
+        emit: (event) => {
+          const checked = agentEventSchema.safeParse(event);
+          if (checked.success) session?.emitAgent(checked.data);
+          else this.log.error(`session ${id}: dropped an invalid ${event.type} event from the ${setup.adapter.kind} adapter`);
+        },
+        setState: (state, problem) => {
+          if (!session?.agent || session.state !== 'running') return;
+          session.agent = { kind: session.agent.kind, version: session.agent.version, state, ...(problem ? { problem: problem.slice(0, 256) } : {}) };
+          this.changed();
+        },
+        writeTerminal: (data) => {
+          if (session?.state === 'running') session.pty.write(utf8Encode(data));
+        },
+        log: this.log,
+      };
+      try {
+        // Agents report paths through symlinks resolved (macOS /tmp is /private/tmp).
+        launch = setup.adapter.launch({ sessionId: id, executable, cwd: realpathSync(cwd), env: this.env, host });
+      } catch (error) {
+        throw new SessionError('spawn_failed', `Could not start the ${setup.adapter.label} integration: ${(error as Error).message}`);
+      }
+    }
     let pty: PtyProcess;
     try {
-      pty = this.spawn(options.command, { cwd, env: this.env, cols: options.cols, rows: options.rows });
+      pty = this.spawn(launch?.command ?? options.command, {
+        cwd,
+        env: launch ? { ...this.env, ...launch.env } : this.env,
+        cols: options.cols,
+        rows: options.rows,
+      });
     } catch (error) {
+      launch?.driver.close();
       throw new SessionError('spawn_failed', `Could not start ${options.command[0]}: ${(error as Error).message}`);
     }
-    const session = new Session({
-      id: randomBytes(9).toString('base64url'),
+    const created = new Session({
+      id,
       title: options.title,
       command: options.command,
       cwd,
@@ -365,11 +461,34 @@ export class SessionManager {
       pty,
       limits: this.limits,
       log: this.log,
+      ...(agent ? { agent } : {}),
+      ...(launch ? { driver: launch.driver } : {}),
     });
+    session = created;
+    this.watch(created);
+    this.sessions.set(id, created);
+    this.changed();
+    return created.info();
+  }
+
+  /** The agent integration of a running session, for a phone's request. */
+  driver(id: string): AgentDriver {
+    const session = this.require(id);
+    if (!session.driver) {
+      throw new SessionError('unsupported', session.agent?.problem ?? 'This session has no agent integration.');
+    }
+    return session.driver;
+  }
+
+  private watch(session: Session): void {
+    const { pty } = session;
     pty.onData((data) => session.output(data));
     pty.onExit(({ exitCode, signal }) => {
       clearTimeout(session.killTimer);
       session.flush();
+      // Settles what the agent asked, so those events come before `exit`.
+      session.driver?.close();
+      session.driver = undefined;
       session.state = 'exited';
       session.exitCode = signal ? null : exitCode;
       session.emit({
@@ -382,9 +501,6 @@ export class SessionManager {
       session.listeners.clear();
       this.changed();
     });
-    this.sessions.set(session.id, session);
-    this.changed();
-    return session.info();
   }
 
   /**

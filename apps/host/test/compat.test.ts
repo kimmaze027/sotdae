@@ -4,11 +4,12 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { generateKeyPair } from '@sotdae/protocol';
 import { SotdaeClient as M1Client, type ClientEvent } from '../../../packages/protocol/test/m1/client.ts';
-import { connect, createSocket, startTestHost, type TestHost } from './helpers.ts';
+import { FakeAdapter, connect, createSocket, startTestHost, type TestHost } from './helpers.ts';
 
 let host: TestHost;
+const agent = new FakeAdapter();
 before(async () => {
-  host = await startTestHost();
+  host = await startTestHost({ agent });
 });
 after(async () => {
   await host.close();
@@ -50,6 +51,36 @@ test('an M1 phone pairs, runs a session, and gets version 1 messages only', asyn
   client.close();
 });
 
+test('an M1 phone runs an agent session as a terminal and never sees agent events', async () => {
+  const client = await connectM1(host.pairing.issue().token);
+  // The M1 client decodes the version 2 preset and session fields by ignoring them.
+  assert.ok(client.welcome.presets.some((p) => p.id === 'agent'));
+  const session = await client.createSession({ preset: 'agent', cols: 80, rows: 24 });
+  const kinds: string[] = [];
+  let text = '';
+  const echoed = new Promise<void>((resolve) => {
+    client.onEvent((event) => {
+      if (event.t === 'sessions' || event.sessionId !== session.id) return;
+      kinds.push(event.t);
+      if (event.t === 'output') text += Buffer.from(event.data, 'base64').toString('utf8');
+      if (text.includes('typed')) resolve();
+    });
+  });
+  const attached = await client.attach(session.id, 1);
+  const agentHost = agent.hosts.at(-1)!;
+  agentHost.emit({ type: 'turn_started', turnId: 't1' });
+  agentHost.emit({ type: 'message', id: 'm1', role: 'assistant', text: 'hidden from M1', done: true });
+  client.sendInput(session.id, new TextEncoder().encode('typed\r'));
+  await echoed;
+  // The agent events took sequence numbers: the M1 client sees a gap, not a message.
+  const exited = new Promise<number>((resolve) => client.onEvent((event) => event.t === 'exit' && event.sessionId === session.id && resolve(event.seq)));
+  await client.kill(session.id);
+  const exitSeq = await exited;
+  assert.ok(kinds.every((t) => t === 'output' || t === 'exit'), JSON.stringify(kinds));
+  assert.ok(exitSeq >= attached.replayFrom + 3);
+  client.close();
+});
+
 test('version 2 requests on a version 1 connection are refused as bad requests', async () => {
   const deviceKey = generateKeyPair();
   const v1 = await connect(host, { token: host.pairing.issue().token, deviceKey, versions: [1] });
@@ -59,7 +90,10 @@ test('version 2 requests on a version 1 connection are refused as bad requests',
 
   const v2 = await connect(host, { deviceKey });
   assert.equal(v2.welcome.version, 2);
-  await assert.rejects(v2.interrupt('s1'), { code: 'unsupported' });
+  // A plain terminal session has no agent to interrupt.
+  const session = await v2.createSession({ preset: 'cat', cols: 80, rows: 24 });
+  await assert.rejects(v2.interrupt(session.id), { code: 'unsupported' });
+  await v2.kill(session.id);
   v2.close();
 });
 

@@ -30,6 +30,7 @@ import {
   type TransportSession,
 } from '@sotdae/protocol';
 import { WebSocketServer, type RawData, type ServerOptions, type WebSocket } from 'ws';
+import { AgentError } from './agents/adapter.ts';
 import type { DeviceStore, PairedDevice } from './devices.ts';
 import type { Logger } from './log.ts';
 import type { PairingTokens } from './pairing.ts';
@@ -302,6 +303,7 @@ class Connection {
         let title: string;
         /** What the log says: never the arguments, which may hold secrets. */
         let logged: string;
+        let agent: Preset['agent'];
         if (message.preset !== undefined && message.command === undefined) {
           const preset = presets.find((p) => p.id === message.preset);
           if (!preset) {
@@ -309,6 +311,7 @@ class Connection {
           }
           command = preset.command;
           title = preset.label;
+          agent = preset.agent;
           logged = `preset ${preset.id}`;
         } else if (message.command !== undefined && message.preset === undefined) {
           command = message.command;
@@ -324,15 +327,19 @@ class Connection {
           cols: message.cols,
           rows: message.rows,
           ...(message.cwd === undefined ? {} : { cwd: message.cwd }),
+          ...(agent === undefined ? {} : { agent }),
         });
         this.server.options.log.info(`${this.label()} started session ${info.id}: ${logged}`);
         return this.send({ t: 'created', id: message.id, session: info });
       }
       case 'attach': {
         this.attachments.get(message.sessionId)?.detach();
-        // Agent events do not exist yet, so only output can be filtered out.
-        const terminal = message.streams?.includes('terminal') ?? true;
-        const attachment = sessions.attach(message.sessionId, message.fromSeq, (event) => this.sendStream(event, terminal));
+        const streams = {
+          terminal: message.streams?.includes('terminal') ?? true,
+          // Version 1 clients cannot decode agent events.
+          agent: this.version >= AGENT_PROTOCOL_VERSION && (message.streams?.includes('agent') ?? false),
+        };
+        const attachment = sessions.attach(message.sessionId, message.fromSeq, (event) => this.sendStream(event, streams));
         this.attachments.set(message.sessionId, attachment);
         this.send({
           t: 'attached',
@@ -341,7 +348,7 @@ class Connection {
           replayFrom: attachment.replayFrom,
           truncated: attachment.truncated,
         });
-        for (const event of attachment.replay) this.sendStream(event, terminal);
+        for (const event of attachment.replay) this.sendStream(event, streams);
         return;
       }
       case 'detach':
@@ -362,13 +369,36 @@ class Connection {
         if (this.version < AGENT_PROTOCOL_VERSION) {
           return this.send({ t: 'error', id: message.id, code: 'bad_request', message: `\`${message.t}\` needs protocol version 2.` });
         }
-        return this.send({ t: 'error', id: message.id, code: 'unsupported', message: 'This host has no agent adapters yet.' });
+        if (message.t === 'push') {
+          return this.send({ t: 'error', id: message.id, code: 'unsupported', message: 'This host does not send push notifications yet.' });
+        }
+        return void this.agentRequest(message);
     }
   }
 
-  private sendStream(event: StreamEvent, terminal: boolean): void {
+  /** Carries out a phone's request to a session's agent; replies `ack` once it was. */
+  private async agentRequest(message: Extract<ClientMessage, { t: 'approve' | 'prompt' | 'interrupt' }>): Promise<void> {
+    try {
+      const driver = this.server.options.sessions.driver(message.sessionId);
+      if (message.t === 'approve') await driver.approve(message.approvalId, message.choiceId);
+      else if (message.t === 'prompt') await driver.prompt(message.text);
+      else await driver.interrupt();
+      this.send({ t: 'ack', id: message.id });
+    } catch (error) {
+      if (error instanceof SessionError || error instanceof AgentError) {
+        this.send({ t: 'error', id: message.id, code: error.code, message: error.message });
+      } else {
+        this.server.options.log.error(`request ${message.t} from ${this.label()} failed: ${String(error)}`);
+        this.send({ t: 'error', id: message.id, code: 'internal', message: 'Internal error.' });
+      }
+    }
+  }
+
+  private sendStream(event: StreamEvent, streams: { terminal: boolean; agent: boolean }): void {
     if (event.t === 'exit') this.send(event);
-    else if (terminal) this.send({ ...event, data: toBase64(event.data) });
+    else if (event.t === 'agent') {
+      if (streams.agent) this.send(event);
+    } else if (streams.terminal) this.send({ ...event, data: toBase64(event.data) });
   }
 }
 

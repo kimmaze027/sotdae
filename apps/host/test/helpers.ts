@@ -2,6 +2,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SotdaeClient, generateKeyPair, type ClientEvent, type KeyPair, type SocketLike } from '@sotdae/protocol';
+import type { AgentAdapter, AgentHost, AgentLaunch, LaunchOptions, ProbeResult } from '../src/agents/adapter.ts';
+import { Approvals } from '../src/agents/approvals.ts';
 import { DeviceStore } from '../src/devices.ts';
 import { silentLogger } from '../src/log.ts';
 import { PairingTokens } from '../src/pairing.ts';
@@ -29,13 +31,61 @@ export interface TestHost {
 
 type ServerLimits = Pick<HostServerOptions, 'maxPendingConnections' | 'maxPendingPerAddress' | 'closeTimeoutMs' | 'handshakeTimeoutMs'>;
 
-export async function startTestHost(options: { now?: () => number; server?: ServerLimits } = {}): Promise<TestHost> {
+/**
+ * An agent adapter for tests: the "agent" is `/bin/cat`, the test emits its
+ * events through `hosts`, and phone requests are recorded in `requests`.
+ */
+export class FakeAdapter implements AgentAdapter {
+  readonly kind = 'claude' as const;
+  readonly label = 'Fake agent';
+  readonly executable = 'cat';
+  readonly hosts: AgentHost[] = [];
+  readonly approvals: Approvals[] = [];
+  readonly requests: string[] = [];
+
+  async probe(): Promise<ProbeResult> {
+    return { version: '1.0.0' };
+  }
+
+  launch(options: LaunchOptions): AgentLaunch {
+    const { host } = options;
+    const approvals = new Approvals(host);
+    this.hosts.push(host);
+    this.approvals.push(approvals);
+    // The session exists once launch has returned.
+    setImmediate(() => host.setState('ready'));
+    return {
+      command: [options.executable],
+      env: {},
+      driver: {
+        prompt: async (text) => {
+          this.requests.push(`prompt ${text}`);
+          host.writeTerminal(`${text}\r`);
+        },
+        interrupt: async () => {
+          this.requests.push('interrupt');
+        },
+        approve: async (id, choice) => {
+          approvals.answer(id, choice);
+          this.requests.push(`approve ${id} ${choice}`);
+        },
+        close: () => approvals.settleAll('agent'),
+      },
+    };
+  }
+}
+
+export async function startTestHost(options: { now?: () => number; server?: ServerLimits; agent?: AgentAdapter } = {}): Promise<TestHost> {
   const { dir, remove } = tempDir();
   ensureStateDir(dir);
   const hostKey = generateKeyPair();
   const devices = new DeviceStore(paths(dir).devices);
   const pairing = new PairingTokens(options.now);
-  const sessions = new SessionManager({ defaultCwd: dir, killGraceMs: 500 });
+  const sessions = new SessionManager({
+    defaultCwd: dir,
+    killGraceMs: 500,
+    ...(options.agent ? { agents: [{ adapter: options.agent, probe: { version: '1.0.0' } }] } : {}),
+  });
   const server = new HostServer({
     hostKey,
     hostName: 'test-host',
@@ -46,6 +96,7 @@ export async function startTestHost(options: { now?: () => number; server?: Serv
     presets: [
       { id: 'cat', label: 'cat', command: ['/bin/cat'] },
       { id: 'sh', label: 'sh', command: ['/bin/sh'] },
+      ...(options.agent ? [{ id: 'agent', label: options.agent.label, command: ['/bin/cat'], agent: options.agent.kind }] : []),
     ],
     log: silentLogger,
     handshakeTimeoutMs: 2000,
