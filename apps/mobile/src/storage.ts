@@ -13,7 +13,7 @@ const HOST_INDEX = 'sotdae.hosts';
 const hostItem = (id: string) => `sotdae.host.${id}`;
 
 export interface StoredHost {
-  /** The host's id from the handshake. */
+  /** Fingerprint of `hostPublicKey`; see hostPolicy.hostIdFor. */
   id: string;
   name: string;
   /** Addresses to try, the last one that worked first. */
@@ -73,9 +73,4 @@ export async function removeHost(id: string): Promise<void> {
   const ids = await readIndex();
   await SecureStore.setItemAsync(HOST_INDEX, JSON.stringify(ids.filter((x) => x !== id)), OPTIONS);
   await SecureStore.deleteItemAsync(hostItem(id), OPTIONS);
-}
-
-/** SecureStore keys allow only [A-Za-z0-9._-]; host ids are hex and dashes. */
-export function isStorableHostId(id: string): boolean {
-  return /^[A-Za-z0-9_-]{1,64}$/.test(id);
 }
