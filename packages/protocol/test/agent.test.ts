@@ -5,6 +5,8 @@ import { test } from 'node:test';
 import {
   MAX_AGENT_TEXT,
   MAX_APPROVAL_CHOICES,
+  MAX_APPROVAL_DETAIL,
+  MAX_CHOICE_SCOPE,
   MAX_DIFF_TEXT,
   MAX_SUMMARY_TEXT,
   chunkText,
@@ -12,6 +14,7 @@ import {
   type AgentEvent,
 } from '../src/agent.ts';
 import { utf8Encode } from '../src/bytes.ts';
+import { revealUnprintable } from '../src/text.ts';
 import {
   MAX_MESSAGE_BYTES,
   ProtocolError,
@@ -58,11 +61,13 @@ const largestEvents: AgentEvent[] = [
     id,
     toolId: id,
     title: '\u{1F600}'.repeat(128),
-    detail: worst(MAX_SUMMARY_TEXT),
+    detail: worst(MAX_APPROVAL_DETAIL),
+    truncated: true,
     choices: Array.from({ length: MAX_APPROVAL_CHOICES }, (_, i) => ({
       id: `${i}`.padEnd(64, 'c'),
       label: '\u{1F600}'.repeat(32),
       kind: 'other' as const,
+      scope: worst(MAX_CHOICE_SCOPE),
     })),
   },
   { type: 'approval_resolved', id, choiceId: 'c'.repeat(64), by: 'phone' },
@@ -84,14 +89,33 @@ test('agent events over their limits are refused', () => {
     { type: 'message', id: 'm', role: 'system', text: 'x', done: true },
     { type: 'tool', id: 't', name: 'Bash\x1b[2K', title: 'ls', status: 'running' },
     { type: 'diff', id: 'd', path: 'a', change: 'modify', unified: 'x'.repeat(MAX_DIFF_TEXT + 1), additions: 0, deletions: 0, truncated: false },
-    { type: 'approval', id: 'a', title: 'Run', detail: '', choices: Array(MAX_APPROVAL_CHOICES + 1).fill({ id: 'y', label: 'Yes', kind: 'approve' }) },
-    { type: 'approval', id: 'a', title: 'Run\u202e', detail: '', choices: [] },
+    { type: 'approval', id: 'a', title: 'Run', detail: '', truncated: false, choices: Array(MAX_APPROVAL_CHOICES + 1).fill({ id: 'y', label: 'Yes', kind: 'approve' }) },
+    { type: 'approval', id: 'a', title: 'Run\u202e', detail: '', truncated: false, choices: [] },
+    // A client must learn whether the detail it shows is complete.
+    { type: 'approval', id: 'a', title: 'Run', detail: 'ls', choices: [] },
+    { type: 'approval', id: 'a', title: 'Run', detail: 'x'.repeat(MAX_APPROVAL_DETAIL + 1), truncated: true, choices: [] },
     { type: 'nope' },
   ];
   for (const event of bad) {
     const bytes = utf8Encode(JSON.stringify({ t: 'agent', sessionId: 's1', seq: 1, event }));
     assert.throws(() => decodeServerMessage(bytes), ProtocolError, JSON.stringify(event).slice(0, 60));
   }
+});
+
+test('unprintable characters in text to approve are split out as visible codes', () => {
+  assert.deepEqual(revealUnprintable('rm -rf ./\u202eexe.txt\u200b; echo\x1b[2K done\r\nnext\tline'), [
+    { text: 'rm -rf ./' },
+    { text: '\u202e', code: 'U+202E' },
+    { text: 'exe.txt' },
+    { text: '\u200b', code: 'U+200B' },
+    { text: '; echo' },
+    { text: '\x1b', code: 'U+001B' },
+    { text: '[2K done' },
+    { text: '\r', code: 'U+000D' },
+    { text: '\nnext\tline' },
+  ]);
+  assert.deepEqual(revealUnprintable(''), [{ text: '' }]);
+  assert.deepEqual(revealUnprintable('\u2028'), [{ text: '\u2028', code: 'U+2028' }]);
 });
 
 test('version 2 requests round-trip and are checked', () => {
