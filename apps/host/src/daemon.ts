@@ -3,7 +3,10 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import type { Server } from 'node:net';
-import { encodePairingUri, escapeUnprintable, fingerprint } from '@sotdae/protocol';
+import { encodePairingUri, escapeUnprintable, fingerprint, type Preset } from '@sotdae/protocol';
+import type { AgentAdapter } from './agents/adapter.ts';
+import { ClaudeAdapter } from './agents/claude.ts';
+import { CodexAdapter } from './agents/codex.ts';
 import { assertNoDaemon, listenControl, type ControlHandler } from './control.ts';
 import { DeviceStore } from './devices.ts';
 import { loadOrCreateHostKey } from './keys.ts';
@@ -12,7 +15,7 @@ import { displayHostName, lanAddresses } from './network.ts';
 import { DEFAULT_PAIRING_TTL_MS, PairingTokens } from './pairing.ts';
 import { defaultShell, detectPresets, loginShellPath, mergePaths } from './presets.ts';
 import { HostServer } from './server.ts';
-import { SessionManager, sessionEnv, type SpawnPty } from './sessions.ts';
+import { SessionManager, sessionEnv, type AgentSetup, type SpawnPty } from './sessions.ts';
 import { ensureStateDir, paths } from './state.ts';
 
 const packageJson: { version: string } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -33,6 +36,7 @@ export interface DaemonOptions {
   spawn?: SpawnPty;
   addresses?: () => string[];
   presetsPath?: string;
+  agents?: AgentAdapter[];
 }
 
 export interface Daemon {
@@ -54,11 +58,16 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
 
   const shell = defaultShell();
   const path = options.presetsPath ?? mergePaths(process.env.PATH, await loginShellPath(shell));
-  const presets = detectPresets(shell, path);
+  const env = sessionEnv(process.env, path);
+  // The state directory is private to the user, so only they can reach the sockets in it.
+  const adapters = options.agents ?? [new ClaudeAdapter(), new CodexAdapter(options.stateDir)];
+  const presets = detectPresets(shell, path, adapters);
+  const agents = await setUpAgents(adapters, presets, env, log);
   const sessions = new SessionManager({
     defaultCwd: homedir(),
-    env: sessionEnv(process.env, path),
+    env,
     log,
+    agents,
     ...(options.spawn ? { spawn: options.spawn } : {}),
   });
   const server = new HostServer({
@@ -147,6 +156,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     control = await listenControl(files.controlSocket, handler);
   } catch (error) {
     await server.close();
+    await closeAgents(agents);
     throw error;
   }
 
@@ -160,6 +170,40 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       control.close();
       await server.close();
       await sessions.shutdown();
+      await closeAgents(agents);
     },
   };
+}
+
+/**
+ * Checks each agent CLI that is offered as a preset and starts the adapters
+ * that can run. A CLI that fails its check still runs as a plain terminal.
+ */
+async function setUpAgents(adapters: readonly AgentAdapter[], presets: readonly Preset[], env: Record<string, string>, log: Logger): Promise<AgentSetup[]> {
+  const offered = adapters.flatMap((adapter) => {
+    const executable = presets.find((p) => p.agent === adapter.kind)?.command[0];
+    return executable ? [{ adapter, executable }] : [];
+  });
+  return Promise.all(
+    offered.map(async ({ adapter, executable }): Promise<AgentSetup> => {
+      const probe = await adapter.probe(executable, env);
+      if (probe.problem) {
+        log.warn(`${adapter.label}: ${probe.problem} Its sessions run as plain terminals.`);
+        return { adapter, probe };
+      }
+      try {
+        await adapter.start?.();
+      } catch (error) {
+        const problem = `Could not start the ${adapter.label} integration: ${(error as Error).message}`;
+        log.warn(problem);
+        return { adapter, probe: { version: probe.version, problem } };
+      }
+      log.info(`${adapter.label} ${probe.version}: structured events on`);
+      return { adapter, probe };
+    }),
+  );
+}
+
+async function closeAgents(agents: readonly AgentSetup[]): Promise<void> {
+  await Promise.all(agents.map(({ adapter, probe }) => (probe.problem ? undefined : adapter.close?.())));
 }
