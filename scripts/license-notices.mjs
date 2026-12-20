@@ -89,6 +89,19 @@ if (process.argv.includes('--check')) {
   const current = existsSync(OUTPUT) ? readFileSync(OUTPUT, 'utf8') : '';
   if (current !== generated) {
     console.error('THIRD_PARTY_NOTICES.md is out of date. Run `pnpm license:notices` and commit the result.');
+    const headings = (text) => new Set(text.split('\n').filter((line) => line.startsWith('## ')));
+    const before = headings(current);
+    const after = headings(generated);
+    for (const h of after) if (!before.has(h)) console.error(`  missing: ${h.slice(3)}`);
+    for (const h of before) if (!after.has(h)) console.error(`  no longer a dependency: ${h.slice(3)}`);
+    const a = current.split('\n');
+    const b = generated.split('\n');
+    const line = b.findIndex((text, i) => text !== a[i]);
+    if (line !== -1) {
+      console.error(`  first difference at line ${line + 1}:`);
+      console.error(`    committed: ${a[line] ?? '(end of file)'}`);
+      console.error(`    generated: ${b[line]}`);
+    }
     process.exit(1);
   }
   console.log('THIRD_PARTY_NOTICES.md is up to date.');
