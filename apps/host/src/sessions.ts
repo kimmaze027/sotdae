@@ -1,7 +1,8 @@
 // Terminal sessions: one pseudo-terminal per session, kept alive whether or
-// not a phone is attached. Each session numbers its stream messages (output
-// and exit) from 1 and keeps the most recent ones in a bounded buffer so a
-// client can attach later and replay from a sequence number.
+// not a phone is attached. Each session merges output that arrives within a
+// few milliseconds, numbers its stream messages (output and exit) from 1, and
+// keeps the most recent ones in a bounded buffer so a client can attach later
+// and replay from a sequence number.
 import { randomBytes } from 'node:crypto';
 import { accessSync, chmodSync, constants, existsSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -9,6 +10,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { MAX_DATA_BYTES, type SessionInfo } from '@sotdae/protocol';
 import { spawn as spawnNodePty } from 'node-pty';
+import { silentLogger, type Logger } from './log.ts';
 import { findExecutable } from './presets.ts';
 
 export interface PtyProcess {
@@ -108,22 +110,84 @@ export interface SessionManagerOptions {
   spawn?: SpawnPty;
   env?: Record<string, string>;
   defaultCwd: string;
-  /** Output bytes kept per session for replay. */
+  /** Bytes kept per session for replay, counting EVENT_OVERHEAD_BYTES per message. */
   bufferBytes?: number;
+  /** Messages kept per session for replay. */
+  bufferEvents?: number;
+  /** Time output is held to merge it with output that follows. */
+  coalesceMs?: number;
   maxSessions?: number;
   /** Time between SIGHUP and SIGKILL on kill. */
   killGraceMs?: number;
+  /** Receives errors thrown by change and stream listeners. */
+  log?: Logger;
 }
 
 export const DEFAULT_BUFFER_BYTES = 256 * 1024;
+export const DEFAULT_BUFFER_EVENTS = 4096;
+/**
+ * What one buffered message costs beyond its payload: the event object in
+ * memory, and the frame and JSON around it when it is replayed.
+ */
+export const EVENT_OVERHEAD_BYTES = 64;
+const DEFAULT_COALESCE_MS = 4;
+
+// Limits for the session description sent to phones, in UTF-16 code units.
+// With unprintable characters replaced, a code unit encodes to at most 3 bytes
+// of JSON, so 32 sessions stay well inside one message.
+const MAX_TITLE = 80;
+const MAX_ARGS = 8;
+const MAX_ARG = 80;
+const MAX_COMMAND = 256;
+const MAX_CWD = 120;
+const ELLIPSIS = '\u2026';
+const UNPRINTABLE = /[\p{Cc}\p{Cf}\u2028\u2029]/gu;
+
+/** Text for display: unprintable characters replaced, cut to `max` with an ellipsis. */
+function displayText(text: string, max: number, keep: 'start' | 'end' = 'start'): string {
+  const clean = text.replace(UNPRINTABLE, '\uFFFD');
+  if (clean.length <= max) return clean;
+  // Do not split a surrogate pair.
+  if (keep === 'end') {
+    let start = clean.length - (max - 1);
+    if (/[\uDC00-\uDFFF]/.test(clean[start]!)) start++;
+    return ELLIPSIS + clean.slice(start);
+  }
+  let end = max - 1;
+  if (/[\uD800-\uDBFF]/.test(clean[end - 1]!)) end--;
+  return clean.slice(0, end) + ELLIPSIS;
+}
+
+/** The argv as shown on the phone: at most MAX_ARGS arguments and MAX_COMMAND code units. */
+function displayCommand(command: readonly string[]): string[] {
+  const shown: string[] = [];
+  let budget = MAX_COMMAND;
+  for (const arg of command) {
+    const text = displayText(arg, Math.min(MAX_ARG, budget));
+    if (shown.length === MAX_ARGS || budget < 2) {
+      shown.push(ELLIPSIS);
+      break;
+    }
+    shown.push(text);
+    budget -= text.length;
+  }
+  return shown;
+}
 
 type Listener = (event: StreamEvent) => void;
+
+interface BufferLimits {
+  bytes: number;
+  events: number;
+  coalesceMs: number;
+}
 
 class Session {
   readonly id: string;
   readonly title: string;
-  readonly command: string[];
-  readonly cwd: string;
+  /** The argv and directory for display; see displayCommand. */
+  private readonly command: string[];
+  private readonly cwd: string;
   readonly createdAt = Date.now();
   cols: number;
   rows: number;
@@ -134,25 +198,41 @@ class Session {
   readonly listeners = new Set<Listener>();
   readonly buffer: StreamEvent[] = [];
   private bufferedBytes = 0;
-  private readonly bufferLimit: number;
+  private readonly limits: BufferLimits;
+  private readonly log: Logger;
+  /** Output read from the pty but not yet numbered and emitted. */
+  private pending: Buffer[] = [];
+  private pendingBytes = 0;
+  private flushTimer: ReturnType<typeof setTimeout> | undefined;
   killTimer: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(init: { id: string; title: string; command: string[]; cwd: string; cols: number; rows: number; pty: PtyProcess; bufferLimit: number }) {
+  constructor(init: {
+    id: string;
+    title: string;
+    command: readonly string[];
+    cwd: string;
+    cols: number;
+    rows: number;
+    pty: PtyProcess;
+    limits: BufferLimits;
+    log: Logger;
+  }) {
     this.id = init.id;
-    this.title = init.title;
-    this.command = init.command;
-    this.cwd = init.cwd;
+    this.title = displayText(init.title, MAX_TITLE);
+    this.command = displayCommand(init.command);
+    this.cwd = displayText(init.cwd, MAX_CWD, 'end');
     this.cols = init.cols;
     this.rows = init.rows;
     this.pty = init.pty;
-    this.bufferLimit = init.bufferLimit;
+    this.limits = init.limits;
+    this.log = init.log;
   }
 
   info(): SessionInfo {
     return {
       id: this.id,
       title: this.title,
-      command: this.command,
+      command: [...this.command],
       cwd: this.cwd,
       createdAt: this.createdAt,
       cols: this.cols,
@@ -163,16 +243,50 @@ class Session {
     };
   }
 
+  /** Takes pty output; it is emitted after `coalesceMs`, or at once when a full message is waiting. */
+  output(data: Uint8Array): void {
+    // Copy: the pty may reuse or hold a larger buffer behind `data`.
+    this.pending.push(Buffer.from(data));
+    this.pendingBytes += data.length;
+    if (this.pendingBytes >= MAX_DATA_BYTES || this.limits.coalesceMs <= 0) {
+      this.flush();
+    } else {
+      this.flushTimer ??= setTimeout(() => this.flush(), this.limits.coalesceMs);
+    }
+  }
+
+  /** Emits pending output as messages of at most MAX_DATA_BYTES. */
+  flush(): void {
+    clearTimeout(this.flushTimer);
+    this.flushTimer = undefined;
+    if (this.pendingBytes === 0) return;
+    const data = this.pending.length === 1 ? this.pending[0]! : Buffer.concat(this.pending, this.pendingBytes);
+    this.pending = [];
+    this.pendingBytes = 0;
+    for (let offset = 0; offset < data.length; offset += MAX_DATA_BYTES) {
+      this.emit({ t: 'output', sessionId: this.id, seq: ++this.lastSeq, data: data.subarray(offset, offset + MAX_DATA_BYTES) });
+    }
+  }
+
   emit(event: StreamEvent): void {
     this.buffer.push(event);
-    if (event.t === 'output') this.bufferedBytes += event.data.length;
+    this.bufferedBytes += eventCost(event);
     // Keep at least the newest event, even if it alone exceeds the limit.
-    while (this.bufferedBytes > this.bufferLimit && this.buffer.length > 1) {
-      const dropped = this.buffer.shift()!;
-      if (dropped.t === 'output') this.bufferedBytes -= dropped.data.length;
+    while ((this.bufferedBytes > this.limits.bytes || this.buffer.length > this.limits.events) && this.buffer.length > 1) {
+      this.bufferedBytes -= eventCost(this.buffer.shift()!);
     }
-    for (const listener of this.listeners) listener(event);
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch (error) {
+        this.log.error(`session ${this.id}: stream listener failed: ${String(error)}`);
+      }
+    }
   }
+}
+
+function eventCost(event: StreamEvent): number {
+  return EVENT_OVERHEAD_BYTES + (event.t === 'output' ? event.data.length : 0);
 }
 
 export interface Attachment {
@@ -190,17 +304,23 @@ export class SessionManager {
   private readonly spawn: SpawnPty;
   private readonly env: Record<string, string>;
   private readonly defaultCwd: string;
-  private readonly bufferBytes: number;
+  private readonly limits: BufferLimits;
   private readonly maxSessions: number;
   private readonly killGraceMs: number;
+  private readonly log: Logger;
 
   constructor(options: SessionManagerOptions) {
     this.spawn = options.spawn ?? spawnPty;
     this.env = options.env ?? sessionEnv(process.env);
     this.defaultCwd = options.defaultCwd;
-    this.bufferBytes = options.bufferBytes ?? DEFAULT_BUFFER_BYTES;
+    this.limits = {
+      bytes: options.bufferBytes ?? DEFAULT_BUFFER_BYTES,
+      events: options.bufferEvents ?? DEFAULT_BUFFER_EVENTS,
+      coalesceMs: options.coalesceMs ?? DEFAULT_COALESCE_MS,
+    };
     this.maxSessions = options.maxSessions ?? 32;
     this.killGraceMs = options.killGraceMs ?? 3000;
+    this.log = options.log ?? silentLogger;
   }
 
   list(): SessionInfo[] {
@@ -243,20 +363,13 @@ export class SessionManager {
       cols: options.cols,
       rows: options.rows,
       pty,
-      bufferLimit: this.bufferBytes,
+      limits: this.limits,
+      log: this.log,
     });
-    pty.onData((data) => {
-      for (let offset = 0; offset < data.length; offset += MAX_DATA_BYTES) {
-        session.emit({
-          t: 'output',
-          sessionId: session.id,
-          seq: ++session.lastSeq,
-          data: data.subarray(offset, offset + MAX_DATA_BYTES),
-        });
-      }
-    });
+    pty.onData((data) => session.output(data));
     pty.onExit(({ exitCode, signal }) => {
       clearTimeout(session.killTimer);
+      session.flush();
       session.state = 'exited';
       session.exitCode = signal ? null : exitCode;
       session.emit({
@@ -348,7 +461,14 @@ export class SessionManager {
   }
 
   private changed(): void {
-    for (const listener of this.changeListeners) listener();
+    // Listeners run inside pty callbacks; an exception there would end the daemon.
+    for (const listener of this.changeListeners) {
+      try {
+        listener();
+      } catch (error) {
+        this.log.error(`session change listener failed: ${String(error)}`);
+      }
+    }
   }
 }
 

@@ -1,10 +1,11 @@
-// Paired devices, stored as JSON (mode 0600). The file is the source of truth:
-// it is re-read on every lookup so `sotdae-host devices revoke` takes effect
-// for new connections even while the daemon runs.
+// Paired devices, stored as JSON (mode 0600) and re-read on every lookup.
+// While the daemon runs it is the only writer: `sotdae-host devices revoke`
+// asks it through the control socket, so a revocation cannot be lost to the
+// daemon's own read-modify-write (pairing, last-seen times). The CLI edits the
+// file itself only when no daemon is running.
 import { existsSync, readFileSync } from 'node:fs';
 import { z } from 'zod';
-import { bytesEqual, fromBase64, toBase64 } from '@sotdae/protocol';
-import { fingerprint } from './keys.ts';
+import { bytesEqual, fingerprint, fromBase64, toBase64 } from '@sotdae/protocol';
 import { ensurePrivateFile, writePrivateFile } from './state.ts';
 
 const pairedDeviceSchema = z.object({

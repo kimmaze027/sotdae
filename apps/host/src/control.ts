@@ -12,7 +12,8 @@ const controlRequestSchema = z.discriminatedUnion('op', [
     addresses: z.array(z.string().regex(/^[A-Za-z0-9.:%-]{1,253}$/)).max(8).optional(),
   }),
   z.object({ op: z.literal('status') }),
-  z.object({ op: z.literal('revoked'), deviceId: z.string() }),
+  /** Removes a paired device and closes its connections, in the daemon. */
+  z.object({ op: z.literal('revoke'), device: z.string().max(64) }),
 ]);
 
 export type ControlRequest = z.infer<typeof controlRequestSchema>;
@@ -40,7 +41,7 @@ export interface DaemonStatus {
 export type ControlMessage =
   | { ok: true; pairing: PairingInfo }
   | { ok: true; status: DaemonStatus }
-  | { ok: true; disconnected: number }
+  | { ok: true; revoked: { id: string; name: string }; disconnected: number }
   | { ok: false; error: string }
   | { event: 'paired'; device: { id: string; name: string } }
   | { event: 'expired' };
@@ -66,18 +67,24 @@ function lines(socket: Socket, onLine: (line: string) => void): void {
   });
 }
 
+/** True when a daemon answers on the control socket. */
+export function controlAlive(path: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const probe = createConnection(path);
+    probe.once('connect', () => {
+      probe.destroy();
+      resolve(true);
+    });
+    probe.once('error', () => resolve(false));
+  });
+}
+
+const ALREADY_RUNNING = 'Another sotdae-host daemon is already running with this state directory.';
+
 /** Fails when another daemon already answers on the socket. */
 export async function listenControl(path: string, handler: ControlHandler): Promise<Server> {
   if (process.platform !== 'win32' && existsSync(path)) {
-    const alive = await new Promise<boolean>((resolve) => {
-      const probe = createConnection(path);
-      probe.once('connect', () => {
-        probe.destroy();
-        resolve(true);
-      });
-      probe.once('error', () => resolve(false));
-    });
-    if (alive) throw new Error('Another sotdae-host daemon is already running with this state directory.');
+    if (await controlAlive(path)) throw new Error(ALREADY_RUNNING);
     unlinkSync(path); // Stale socket from a daemon that did not shut down cleanly.
   }
   const server = createServer((socket) => {
@@ -107,6 +114,11 @@ export async function listenControl(path: string, handler: ControlHandler): Prom
   });
   if (process.platform !== 'win32') chmodSync(path, 0o600);
   return server;
+}
+
+/** Fails early, before the daemon opens its LAN port, when another daemon runs. */
+export async function assertNoDaemon(path: string): Promise<void> {
+  if (await controlAlive(path)) throw new Error(ALREADY_RUNNING);
 }
 
 export class DaemonNotRunningError extends Error {
