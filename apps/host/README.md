@@ -49,6 +49,29 @@ it is not already your shell), and `claude` and `codex` when they are on the
 Sessions keep running while no phone is connected and end when the daemon
 stops.
 
+### Agent sessions
+
+Sessions started from the `claude` or `codex` preset also report a
+structured conversation to the phone: messages, tool calls, diffs, and
+approval requests, which can be answered on the phone or in the terminal.
+The daemon starts the CLI with documented options only (Claude Code hook
+settings; Codex `--remote` to an app server the daemon runs) and never reads
+your agent credentials. It checks each CLI's version at startup: Claude Code
+needs 2.1.335 or later; Codex needs `codex app-server` and `--remote`. With
+an older CLI the session still runs as a terminal. Details:
+[docs/adapters.md](../../docs/adapters.md).
+
+To try it without an agent account, `node apps/host/demo/codex-demo.ts` runs
+the real Codex CLI against a local scripted model; see
+[docs/adapters.md](../../docs/adapters.md#demo-mode-without-an-agent-account).
+
+### Push notifications
+
+When a paired phone turned notifications on, the daemon sends a notification
+through the Expo push service while that phone is not connected and an agent
+waits for an approval or ends a turn. The host needs no credentials for it.
+Notifications carry no content; see [docs/privacy.md](../../docs/privacy.md).
+
 ### Pairing
 
 `pair` asks the running daemon for a one-time code that expires after five
@@ -93,6 +116,8 @@ service environment.
 | `host-key.json` | The host's X25519 key pair. Deleting it unpairs every phone. |
 | `devices.json` | Paired device public keys and names. |
 | `control.sock` | Control socket used by `pair`, `status`, and `devices revoke`. |
+| `push.json` | Each paired phone's push token and mutes. |
+| `codex-*.sock` | Bridge sockets of running Codex sessions. |
 
 The directory is created with mode 0700 and the files with 0600; the daemon
 tightens them if they were loosened.
