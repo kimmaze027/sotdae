@@ -292,3 +292,8 @@ asks to run `touch NOTES.md` outside the sandbox, which needs an approval,
 then edits `hello.py` in the demo project, which shows a diff, and ends the
 turn. Answer the approval on the phone or in the terminal. Later prompts get
 a short canned reply; restart the demo to run the turn again.
+
+With Codex 0.179 on macOS the edit sometimes never completes: the file
+helper Codex starts for `apply_patch` stops responding, and the turn stays
+"Working". This was also seen with Codex alone, without Sotdae. The diff is
+shown before the edit runs; stop the turn from the phone or the terminal.
