@@ -8,6 +8,7 @@
     "node": ">=26.0.0 <27"
   },
   "scripts": {
+    "host": "node apps/host/bin/sotdae-host.js",
     "typecheck": "pnpm -r --if-present run typecheck",
     "lint": "pnpm -r --if-present run lint",
     "test": "pnpm -r --if-present run test",

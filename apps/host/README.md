@@ -1,0 +1,104 @@
+# sotdae-host
+
+The computer side of Sotdae. It runs coding agents (Claude Code, Codex, or any
+command) in pseudo-terminals on your machine, under your own login, and lets
+the paired Sotdae app watch and type into them over the LAN.
+
+Sotdae never sees your agent credentials and never calls an agent vendor's
+API: it starts the official CLI you already installed and relays terminal
+bytes over an end-to-end encrypted channel ([protocol](../../docs/protocol.md)).
+
+## Requirements
+
+- macOS or Linux.
+- Node.js 26 (22.18 or later works: the CLI runs its TypeScript sources with
+  Node's built-in type stripping).
+- A C/C++ toolchain only on Linux, where `node-pty` builds from source during
+  `pnpm install` (`build-essential` and `python3` on Debian/Ubuntu). macOS uses
+  the prebuilt binary.
+
+Windows is not supported yet: `node-pty` has a ConPTY backend and the control
+channel uses a named pipe there, but nothing is tested on Windows and session
+shutdown relies on POSIX process groups.
+
+## Usage
+
+From the repository root after `pnpm install`:
+
+```sh
+pnpm host start        # run the daemon in the foreground (Ctrl-C stops it and its sessions)
+pnpm host pair         # in another terminal: show a QR code for the phone
+pnpm host devices list
+pnpm host devices revoke <id>
+pnpm host status
+```
+
+`pnpm host <args>` is `node apps/host/bin/sotdae-host.js <args>`.
+
+| Command | Options |
+| --- | --- |
+| `start` | `--port <n>` (default 7310), `--listen <address>` (default `0.0.0.0`) |
+| `pair` | `--ttl <seconds>` (default 300), `--address <addr>` (repeatable; overrides the detected LAN addresses), `--uri` (also print the code as text) |
+| `devices list` | `--json` |
+| all | `--state-dir <dir>` or `SOTDAE_HOST_HOME` |
+
+The daemon offers these presets to the phone: your login shell, `bash` (when
+it is not already your shell), and `claude` and `codex` when they are on the
+`PATH` of your login shell. The phone can also start any other command.
+
+Sessions keep running while no phone is connected and end when the daemon
+stops.
+
+### Pairing
+
+`pair` asks the running daemon for a one-time code that expires after five
+minutes, shows it as a QR code, and waits until a phone uses it. Anyone who
+sees the code before it is used can pair, so do not show it in a screen share.
+Check `devices list` now and then and revoke devices you do not recognize;
+revoking closes their live connections at once.
+
+### Running in the background
+
+`start` stays in the foreground and logs to stderr. To keep it running, use
+your service manager, for example a systemd user unit:
+
+```ini
+# ~/.config/systemd/user/sotdae-host.service
+[Service]
+ExecStart=/usr/bin/node /path/to/sotdae/apps/host/bin/sotdae-host.js start
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+or a launchd agent on macOS (`~/Library/LaunchAgents`, `RunAtLoad`,
+`KeepAlive`). The daemon reads `PATH` from your login shell at startup, so
+agent CLIs installed by your shell profile are found even under a minimal
+service environment.
+
+## State
+
+| Platform | Directory |
+| --- | --- |
+| macOS | `~/Library/Application Support/sotdae-host` |
+| Linux | `$XDG_STATE_HOME/sotdae-host` (default `~/.local/state/sotdae-host`) |
+
+| File | Contents |
+| --- | --- |
+| `host-key.json` | The host's X25519 key pair. Deleting it unpairs every phone. |
+| `devices.json` | Paired device public keys and names. |
+| `control.sock` | Control socket used by `pair`, `status`, and `devices revoke`. |
+
+The directory is created with mode 0700 and the files with 0600; the daemon
+tightens them if they were loosened.
+
+## Tests
+
+```sh
+pnpm --filter @sotdae/host test
+```
+
+The tests run real pseudo-terminals (`/bin/cat`, a small Node script as a fake
+agent CLI) and a real WebSocket connection with the same client code the
+phone uses.
