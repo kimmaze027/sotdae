@@ -45,6 +45,7 @@ export function ensurePrivateFile(path: string): boolean {
 export const paths = (stateDir: string) => ({
   hostKey: join(stateDir, 'host-key.json'),
   devices: join(stateDir, 'devices.json'),
+  push: join(stateDir, 'push.json'),
   controlSocket:
     process.platform === 'win32'
       ? `\\\\.\\pipe\\sotdae-host-${Buffer.from(stateDir).toString('hex').slice(-32)}`

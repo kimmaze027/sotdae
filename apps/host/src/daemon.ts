@@ -14,6 +14,7 @@ import type { Logger } from './log.ts';
 import { displayHostName, lanAddresses } from './network.ts';
 import { DEFAULT_PAIRING_TTL_MS, PairingTokens } from './pairing.ts';
 import { defaultShell, detectPresets, loginShellPath, mergePaths } from './presets.ts';
+import { ExpoPushSender, Notifier, PushStore, type PushSender } from './push.ts';
 import { HostServer } from './server.ts';
 import { SessionManager, sessionEnv, type AgentSetup, type SpawnPty } from './sessions.ts';
 import { ensureStateDir, paths } from './state.ts';
@@ -41,6 +42,8 @@ export interface DaemonOptions {
   addresses?: () => string[];
   presetsPath?: string;
   agents?: AgentAdapter[];
+  pushSender?: PushSender;
+  pushDelayMs?: number;
 }
 
 export interface Daemon {
@@ -78,6 +81,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     agents,
     ...(options.spawn ? { spawn: options.spawn } : {}),
   });
+  const push = new PushStore(files.push, log);
   const server = new HostServer({
     hostKey,
     hostName,
@@ -87,7 +91,18 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     sessions,
     presets,
     log,
+    push,
   });
+  const notifier = new Notifier({
+    hostId,
+    store: push,
+    sender: options.pushSender ?? new ExpoPushSender(),
+    pairedDevices: () => new Set(devices.list().map((d) => d.id)),
+    isConnected: (deviceId) => server.isDeviceConnected(deviceId),
+    log,
+    ...(options.pushDelayMs === undefined ? {} : { delayMs: options.pushDelayMs }),
+  });
+  const stopNotifier = sessions.onAgentEvent((sessionId, event) => notifier.onAgentEvent(sessionId, event));
   const address = await server.listen(options.port, options.listen);
   const addresses = options.addresses ?? lanAddresses;
 
@@ -116,6 +131,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         }
         if (!removed) return reply({ ok: false, error: `No paired device matches "${request.device}".` });
         const disconnected = server.disconnectDevice(removed.id);
+        push.remove(removed.id);
         log.info(`revoked ${escapeUnprintable(removed.name)} (${removed.id}); closed ${disconnected} connection(s)`);
         return reply({ ok: true, revoked: { id: removed.id, name: removed.name }, disconnected });
       }
@@ -163,6 +179,8 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   try {
     control = await listenControl(files.controlSocket, handler);
   } catch (error) {
+    stopNotifier();
+    await notifier.close();
     await server.close();
     await closeAgents(agents);
     throw error;
@@ -176,6 +194,8 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     hostId,
     close: async () => {
       control.close();
+      stopNotifier();
+      await notifier.close();
       await server.close();
       await sessions.shutdown();
       await closeAgents(agents);

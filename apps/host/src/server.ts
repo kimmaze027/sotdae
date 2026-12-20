@@ -34,6 +34,7 @@ import { AgentError } from './agents/adapter.ts';
 import type { DeviceStore, PairedDevice } from './devices.ts';
 import type { Logger } from './log.ts';
 import type { PairingTokens } from './pairing.ts';
+import type { PushStore } from './push.ts';
 import { SessionError, type Attachment, type SessionManager, type StreamEvent } from './sessions.ts';
 
 export interface HostServerOptions {
@@ -45,6 +46,8 @@ export interface HostServerOptions {
   sessions: SessionManager;
   presets: Preset[];
   log: Logger;
+  /** Where phones' push settings are kept; without it the host refuses `push`. */
+  push?: PushStore;
   /** Time from TCP accept to a valid `hello`. Default 10 s. */
   handshakeTimeoutMs?: number;
   /**
@@ -369,11 +372,17 @@ class Connection {
         if (this.version < AGENT_PROTOCOL_VERSION) {
           return this.send({ t: 'error', id: message.id, code: 'bad_request', message: `\`${message.t}\` needs protocol version 2.` });
         }
-        if (message.t === 'push') {
-          return this.send({ t: 'error', id: message.id, code: 'unsupported', message: 'This host does not send push notifications yet.' });
-        }
+        if (message.t === 'push') return this.setPush(message);
         return void this.agentRequest(message);
     }
+  }
+
+  private setPush(message: Extract<ClientMessage, { t: 'push' }>): void {
+    const { push, log } = this.server.options;
+    if (!push) return this.send({ t: 'error', id: message.id, code: 'unsupported', message: 'This host does not send push notifications.' });
+    push.set(this.device!.id, { token: message.token, muted: message.muted, mutedSessions: message.mutedSessions });
+    log.info(`push for ${this.label()}: ${message.token ? (message.muted ? 'muted' : 'on') : 'off'}`);
+    this.send({ t: 'ack', id: message.id });
   }
 
   /** Carries out a phone's request to a session's agent; replies `ack` once it was. */
@@ -523,6 +532,12 @@ export class HostServer {
       }
     }
     return count;
+  }
+
+  /** Whether the device has an authenticated connection open. */
+  isDeviceConnected(deviceId: string): boolean {
+    for (const connection of this.connections) if (connection.isReady && connection.device?.id === deviceId) return true;
+    return false;
   }
 
   get connectionCount(): number {

@@ -10,6 +10,7 @@ import { AGENT_LABELS, ApprovalCard, DiffLink, MessageRow, NoticeRow, ToolRow } 
 import type { ChatItem, ChatState } from '../chat/reducer.ts';
 import { answerApproval, chatStore } from '../chat/store.ts';
 import { hosts } from '../connection';
+import { NotifyButton } from './NotifyButton';
 import { colors, common, describeConnection, useConnectionState, useNow, useSessions } from '../ui';
 
 /** Widest the conversation gets on a tablet, for readable line lengths. */
@@ -139,6 +140,7 @@ export function ChatScreen(props: {
             {activity}
           </Text>
         </View>
+        {agent ? <NotifyButton hostId={props.hostId} sessionId={props.sessionId} /> : null}
         <Pressable onPress={props.onTerminal} hitSlop={8} accessibilityRole="button" accessibilityLabel="Show the terminal">
           <Text style={common.headerAction}>Terminal</Text>
         </Pressable>
