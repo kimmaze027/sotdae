@@ -17,9 +17,21 @@ one without replacing it.
 
 ## M2: Agent-aware mobile UI
 
-- A chat-style view for coding agents next to the raw terminal.
-- Approve or deny agent permission requests from the phone.
-- Push notifications when an agent needs attention or finishes.
+- Protocol version 2: structured agent events (messages, tool calls, diffs,
+  approvals, turns, errors) on the session's sequence numbers; version 1
+  phones keep working ([protocol.md](protocol.md#version-2-agent-events)).
+- Host adapters for Claude Code (hooks) and Codex (app server), through their
+  documented interfaces only, with an adapter contract for more agents
+  ([adapters.md](adapters.md)).
+- A chat view next to the raw terminal: collapsible tool calls, highlighted
+  diffs per file, approval cards answered from the phone or the terminal,
+  whichever comes first, a composer, and stop.
+- Push notifications when an agent waits for an approval or ends a turn,
+  carrying no content, with mutes per computer and per session
+  ([privacy.md](privacy.md)).
+- Push delivery to a device needs the publisher's Expo project and FCM and
+  APNs credentials in the build
+  ([apps/mobile/README.md](../apps/mobile/README.md#push-notifications)).
 
 ## M3: Resilient sessions
 
