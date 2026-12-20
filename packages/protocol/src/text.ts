@@ -35,6 +35,34 @@ export function cleanName(text: string, max: number, fallback: string): string {
   return out.length > 0 ? out : fallback;
 }
 
+/** One piece of text for display: shown as is, or one unprintable character to show as a code. */
+export interface DisplayPiece {
+  text: string;
+  /** Set for an unprintable character: its code point as `U+XXXX`. */
+  code?: string;
+}
+
+/**
+ * Splits text that a person must read exactly, such as a command to approve,
+ * into printable runs and single unprintable characters (control, format, and
+ * separator characters), so a client can show each of those as a visible code
+ * instead of letting it reorder, hide, or rewrite the text around it. Line
+ * feeds and tabs stay as text.
+ */
+export function revealUnprintable(text: string): DisplayPiece[] {
+  const pieces: DisplayPiece[] = [];
+  let start = 0;
+  for (const match of text.matchAll(UNPRINTABLE_ALL)) {
+    const char = match[0];
+    if (char === '\n' || char === '\t') continue;
+    if (match.index > start) pieces.push({ text: text.slice(start, match.index) });
+    pieces.push({ text: char, code: `U+${char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}` });
+    start = match.index + char.length;
+  }
+  if (start < text.length || pieces.length === 0) pieces.push({ text: text.slice(start) });
+  return pieces;
+}
+
 /**
  * Escapes unprintable characters as `\u{…}` for output to a terminal or log,
  * so a name that predates validation, or comes from elsewhere, is shown

@@ -334,12 +334,31 @@ not push the conversation out of the replay.
 | `message` | `id`, `role`, `text`, `done` | A chunk of a user or assistant message. Chunks with the same `id` are appended in order; `done` marks the last one. Streaming text arrives as several chunks. At most 8 KiB of text per chunk. |
 | `tool` | `id`, `name`, `title`, `status`, `result?`, `truncated?` | A tool call. Later events with the same `id` replace the state: `running`, then `completed`, `failed`, or `declined`. `title` summarizes the input (a command line, a path); `result` is the start or end of the output. Each at most 2 KiB. |
 | `diff` | `id`, `toolId?`, `path`, `change`, `unified`, `additions`, `deletions`, `truncated` | The change to one file as a unified diff without the `---`/`+++` header, at most 8 KiB; `truncated` says the rest is in the terminal. `change` is `add`, `modify`, `delete`, or `rename`. Later events with the same `id` replace earlier ones. |
-| `approval` | `id`, `toolId?`, `title`, `detail`, `choices` | The agent waits for a decision. Each choice is `{id, label, kind}` with `kind` `approve`, `deny`, or `other` (the agent's own options). No choices means the request can only be answered in the terminal. |
-| `approval_resolved` | `id`, `choiceId` (or null), `by` | The request is settled: by a phone (`phone`), in the terminal (`terminal`), or the agent moved on (`agent`). |
+| `approval` | `id`, `toolId?`, `title`, `detail`, `truncated`, `choices` | The agent waits for a decision. `detail` is the command, file, or question exactly as the agent reported it, at most 6 KiB; `truncated` says it, or a diff of the same tool call, was cut. Each choice is `{id, label, kind, scope?}` with `kind` `approve`, `deny`, or `other` (the agent's own options); `scope` describes what the choice changes beyond this request, such as a saved permission rule. No choices means the request can only be answered in the terminal. |
+| `approval_resolved` | `id`, `choiceId` (or null), `by` | The request is settled: by a phone (`phone`), in the terminal (`terminal`), or `agent` when the agent dropped it or it was settled where the host cannot tell who answered. |
 | `error` | `message` | Something failed in the agent or the adapter. |
 
 Unknown event types are a protocol error in version 2; new types need a new
 protocol version.
+
+Rules for showing an approval, because it is what a person reads before
+letting the agent act on their computer:
+
+- `detail` and `scope` can contain control and format characters (bidi
+  overrides, zero-width characters, carriage returns, ANSI escapes) that make
+  the text on screen differ from what runs. A client renders every
+  character in Unicode categories Cc and Cf, and U+2028/U+2029, as a visible
+  code in a distinct style (`revealUnprintable` in `@sotdae/protocol`); only
+  line feeds and tabs are shown as whitespace.
+- When `truncated` is true the host offers no `approve` or `other` choices,
+  and a client offers none either, whatever the event lists: the full text
+  can only be reviewed in the terminal.
+- A client shows a choice's `scope` and asks for confirmation before sending
+  a choice that has one.
+
+Replay keeps the newest agent events. An `approval` evicted from the agent
+buffer is not sent again on attach, so a reconnecting client may not see
+every open request; it stays answerable in the terminal.
 
 ### Agent requests
 
@@ -353,9 +372,11 @@ protocol version.
 `approve`, `prompt`, and `interrupt` on a session without an agent adapter,
 or whose adapter is unavailable, fail with `unsupported`.
 
-The terminal always stays usable. An approval is open in two places at once,
-the phone and the agent's own prompt; the first answer wins and the host
-reports the outcome with `approval_resolved`.
+The terminal always stays usable. The host settles each approval exactly
+once, by whichever side it accepts first, and reports the outcome with
+`approval_resolved`; an `approve` after that fails with `not_found`. Which
+side may answer depends on what the agent's documented interfaces allow; a
+request the phone may not answer comes with no choices.
 
 ## Threat model
 

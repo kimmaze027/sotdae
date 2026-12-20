@@ -16,6 +16,10 @@ export const MAX_AGENT_TEXT = 8 * 1024;
 export const MAX_DIFF_TEXT = 8 * 1024;
 /** Largest tool input summary or result summary, in UTF-16 code units. */
 export const MAX_SUMMARY_TEXT = 2 * 1024;
+/** Largest `detail` of one approval: the command or text a person approves. */
+export const MAX_APPROVAL_DETAIL = 6 * 1024;
+/** Largest `scope` of one approval choice. */
+export const MAX_CHOICE_SCOPE = 256;
 /** Largest number of choices on one approval request. */
 export const MAX_APPROVAL_CHOICES = 8;
 
@@ -94,12 +98,19 @@ export const approvalChoiceSchema = z.object({
   label: printableText(1, 64),
   /** How a client styles the button. `other` covers an agent's own options. */
   kind: z.enum(['approve', 'deny', 'other']),
+  /**
+   * What the choice changes beyond this one request, such as a permission
+   * rule saved to the agent's settings or a mode for the rest of the session.
+   * Absent for a choice that answers only this request. A client shows it
+   * before the choice is sent, and renders unprintable characters visibly.
+   */
+  scope: z.string().min(1).max(MAX_CHOICE_SCOPE).optional(),
 });
 
 /**
- * The agent asks for permission or a decision. The agent's own prompt stays
- * answerable in the terminal; whichever answer arrives first wins, and the
- * host sends `approval_resolved` either way.
+ * The agent asks for permission or a decision. The host decides which side
+ * may answer: `choices` lists what a phone may send, and the host settles the
+ * request exactly once, reporting how with `approval_resolved`.
  */
 export const approvalEventSchema = z.object({
   type: z.literal('approval'),
@@ -107,8 +118,19 @@ export const approvalEventSchema = z.object({
   toolId: eventId.optional(),
   /** What is asked, in a few words. */
   title: printableText(1, 256),
-  /** The command, file, or question in full (cut to the limit). */
-  detail: summary,
+  /**
+   * The command, file, or question exactly as the agent reported it. It may
+   * contain control and format characters (bidi overrides, zero-width
+   * characters, ANSI escapes); a client renders them visibly.
+   */
+  detail: z.string().max(MAX_APPROVAL_DETAIL),
+  /**
+   * True when `detail`, or a diff of the same tool call that shows what is
+   * approved, was cut. The host then offers no `approve` or `other` choices,
+   * and a client must not offer them either: the full text can only be
+   * reviewed in the terminal.
+   */
+  truncated: z.boolean(),
   /** Empty when the request can only be answered in the terminal. */
   choices: z.array(approvalChoiceSchema).max(MAX_APPROVAL_CHOICES),
 });
@@ -118,7 +140,11 @@ export const approvalResolvedEventSchema = z.object({
   id: eventId,
   /** The choice that was taken, when the host knows it. */
   choiceId: z.string().min(1).max(64).nullable(),
-  /** Who answered: a phone, the agent's own prompt in the terminal, or nobody (the agent moved on). */
+  /**
+   * Who answered: a phone, the agent's own prompt in the terminal, or `agent`
+   * when the agent dropped the request or it was settled where the host cannot
+   * tell (so a client should not word it as "nobody answered").
+   */
   by: z.enum(['phone', 'terminal', 'agent']),
 });
 
