@@ -1,0 +1,281 @@
+# Sotdae protocol
+
+Version 1. This document specifies how the Sotdae app on a phone talks to
+`sotdae-host` on a computer: pairing, the encrypted handshake, and the
+application messages. The reference implementation is
+[`packages/protocol`](../packages/protocol); the host side lives in
+[`apps/host`](../apps/host).
+
+## Overview
+
+```text
+phone (initiator)                                   host (responder)
+  |  WebSocket over TCP, LAN address from pairing           |
+  |-- [0x01] Noise IK message 1: e, es, s, ss, payload ----->|  host checks device key or pairing token
+  |<- [0x01] Noise IK message 2: e, ee, se, payload ---------|  ok / rejected
+  |== Noise transport: hello ==============================>|
+  |<= Noise transport: welcome =============================|
+  |<=> requests, replies, terminal output, input ===========|
+```
+
+- The phone always initiates. The host listens on one TCP port (default
+  7310) and speaks WebSocket (RFC 6455) on it, using binary frames only.
+- Every frame after the handshake is one Noise transport message, which
+  carries exactly one application message (UTF-8 JSON).
+- The WebSocket layer itself is not encrypted (`ws://`). Confidentiality,
+  integrity, and authentication come from the Noise channel, which does not
+  depend on certificates, DNS, or the network path.
+
+## Keys
+
+| Key | Type | Lives in | Purpose |
+| --- | --- | --- | --- |
+| Host static key | X25519 key pair | host state directory, `host-key.json`, mode 0600 | Identifies the host. The public key is in the pairing QR code. |
+| Device static key | X25519 key pair | phone OS secure store (Keychain / Android Keystore-backed storage) | Identifies one phone install. The host stores the public key when pairing. |
+| Pairing token | 32 random bytes | host memory only; QR code | One-time proof that the person pairing can see the host's terminal. |
+| Ephemeral keys | X25519 key pairs | memory, one per connection | Forward secrecy. |
+
+## Pairing
+
+1. The user runs `sotdae-host pair` on the computer. The running daemon
+   creates a pairing token (32 bytes from the OS CSPRNG) that expires after
+   5 minutes and is valid for one successful use. The token is never written
+   to disk or to logs.
+2. The CLI shows the pairing offer as a QR code and as text:
+
+   ```text
+   sotdae://pair?v=1&n=<host name>&a=<addr>,<addr>&p=<port>&k=<host key>&t=<token>&x=<expiry>
+   ```
+
+   | Field | Meaning |
+   | --- | --- |
+   | `v` | Pairing URI version, `1`. |
+   | `n` | Host display name. |
+   | `a` | Comma-separated LAN addresses to try, most likely first (at most 8). |
+   | `p` | TCP port. |
+   | `k` | Host static public key, base64url without padding (32 bytes). |
+   | `t` | Pairing token, base64url without padding (32 bytes). |
+   | `x` | Expiry, Unix seconds. |
+
+   Values are percent-encoded. The QR code is a secret until it expires or is
+   used.
+3. The phone generates its device key pair on first use and connects to the
+   addresses in order, running the handshake below with
+   `kind: "pair"` and the token. The host checks the token:
+   - unknown token, or a token that was already used: `pairing_invalid`;
+   - a token past its expiry: `pairing_expired`;
+   - otherwise the token is consumed **before** message 2 is sent, and the
+     device public key is stored in `devices.json` (mode 0600).
+4. The phone stores the host record (name, addresses, port, host public key)
+   only after it receives a successful message 2.
+
+Later connections use `kind: "connect"`; the host accepts them only from a
+stored device key.
+
+## Handshake
+
+The handshake is the [Noise Protocol Framework](https://noiseprotocol.org/noise.html)
+(revision 34) pattern **IK** with the protocol name
+`Noise_IK_25519_ChaChaPoly_SHA256`:
+
+```text
+IK:
+  <- s
+  ...
+  -> e, es, s, ss
+  <- e, ee, se
+```
+
+- Prologue: the ASCII bytes `sotdae handshake v1`.
+- DH: X25519 (RFC 7748). Low-order public keys are rejected.
+- Cipher: ChaCha20-Poly1305 (RFC 8439), Noise nonce encoding.
+- Hash: SHA-256, HKDF as defined by Noise.
+- Implementation: the Noise state machine is in
+  [`packages/protocol/src/noise.ts`](../packages/protocol/src/noise.ts); the
+  primitives come from the audited `@noble/curves`, `@noble/ciphers`, and
+  `@noble/hashes` libraries. A test checks the implementation against the
+  public Noise test vector for this protocol name.
+
+### Frames
+
+| # | Direction | WebSocket binary frame |
+| --- | --- | --- |
+| 1 | phone → host | `0x01` (handshake version), then Noise message 1 |
+| 2 | host → phone | `0x01`, then Noise message 2 |
+| 3+ | both | one Noise transport message (ciphertext + 16-byte tag), at most 65535 bytes |
+
+Text frames are a protocol error.
+
+### Handshake payloads
+
+Message 1 payload (encrypted to the host's static key, JSON):
+
+```json
+{ "kind": "connect", "deviceName": "Pixel 9" }
+{ "kind": "pair", "deviceName": "Pixel 9", "token": "<43 base64url chars>" }
+```
+
+Message 2 payload (encrypted, authenticated by the host's static key):
+
+```json
+{ "ok": true, "host": { "name": "studio-mac", "id": "<host key fingerprint>" } }
+{ "ok": false, "reason": "unknown_device" | "pairing_invalid" | "pairing_expired" }
+```
+
+After `ok: false` the host closes the WebSocket with code 4003. A rejection is
+sent inside message 2 so that the phone can trust it came from the real host
+and show the reason.
+
+### Host behavior during the handshake
+
+- Message 1 must arrive within 10 seconds of the WebSocket upgrade, and the
+  whole handshake plus `hello` within 10 seconds. Otherwise the host closes
+  with 4008.
+- If message 1 cannot be decrypted (the phone holds a different host key, or
+  the frame is corrupted), the host closes with 4001 and sends nothing else.
+- The host limits concurrent unauthenticated connections (code 4013 when
+  busy) and the WebSocket frame size (64 KiB).
+
+### WebSocket close codes
+
+| Code | Meaning |
+| --- | --- |
+| 1000 | Normal close. |
+| 1001 | Host shutting down. |
+| 4000 | Protocol error: undecryptable transport frame, invalid message, text frame. |
+| 4001 | Handshake failed: message 1 could not be read (wrong host key). |
+| 4003 | Not authorized: see the reason in message 2. |
+| 4008 | Handshake timeout. |
+| 4009 | The device was revoked while connected. |
+| 4010 | No common protocol version. |
+| 4013 | Host busy. |
+
+## Application messages
+
+Each transport message carries one JSON object with a type field `t`.
+Requests carry a client-chosen integer `id` (0 to 2^31-1); the host answers
+with the same `id`. Receivers ignore unknown fields; a change that removes or
+redefines a field needs a new protocol version. Schemas, with limits, are in
+[`messages.ts`](../packages/protocol/src/messages.ts).
+
+### Version negotiation
+
+The first message from the phone is `hello`:
+
+```json
+{ "t": "hello", "versions": [1], "client": { "name": "Sotdae", "version": "0.1.0" } }
+```
+
+The host picks the highest version in both lists and answers `welcome`:
+
+```json
+{ "t": "welcome", "version": 1, "host": { "name": "studio-mac", "version": "0.1.0" },
+  "presets": [ { "id": "shell", "label": "Shell (zsh)", "command": ["/bin/zsh", "-l"] } ] }
+```
+
+With no common version, it sends `error` with code `unsupported_version`
+and closes with 4010.
+
+### Requests and replies
+
+| Request | Reply | Notes |
+| --- | --- | --- |
+| `{t:"list", id}` | `{t:"sessions", id, sessions}` | |
+| `{t:"create", id, preset? , command?, cwd?, cols, rows}` | `{t:"created", id, session}` | `preset` is an id from `welcome.presets`; `command` is an argv array. Exactly one of them. |
+| `{t:"attach", id, sessionId, fromSeq?}` | `{t:"attached", id, session, replayFrom, truncated}` | Starts streaming; see below. |
+| `{t:"detach", id, sessionId}` | `{t:"detached", id, sessionId}` | Stops streaming; the process keeps running. |
+| `{t:"kill", id, sessionId}` | `{t:"killed", id, sessionId}` | Sends SIGHUP to the process group's leader, then SIGKILL after 3 s. |
+| `{t:"ping", id}` | `{t:"pong", id}` | Liveness check. |
+
+Messages without a reply:
+
+| Message | Meaning |
+| --- | --- |
+| `{t:"input", sessionId, data}` | Bytes to write to the terminal, base64, at most 16 KiB decoded. |
+| `{t:"resize", sessionId, cols, rows}` | New terminal size (1-1000 each). The last resize from any client wins. |
+
+Errors: `{t:"error", id?, code, message}` with `code` one of `bad_request`,
+`unsupported_version`, `not_found`, `spawn_failed`, `limit`, `internal`.
+
+A session is described by:
+
+```json
+{ "id": "k3J9...", "title": "bash", "command": ["/bin/bash", "-l"], "cwd": "/Users/me",
+  "createdAt": 1766217600000, "cols": 80, "rows": 24,
+  "state": "running", "exitCode": null, "lastSeq": 128 }
+```
+
+The host also sends `{t:"sessions", sessions}` without an `id` whenever the
+session list changes (created, exited, removed).
+
+### Stream messages and sequence numbers
+
+| Message | Meaning |
+| --- | --- |
+| `{t:"output", sessionId, seq, data}` | Terminal output bytes, base64, at most 16 KiB decoded. |
+| `{t:"exit", sessionId, seq, exitCode, signal}` | The process ended. Last stream message of the session. |
+
+Every stream message of a session carries `seq`, which starts at 1 and grows
+by exactly one per stream message of that session, independently of which
+client is attached. `lastSeq` in the session info is the newest one.
+
+The host keeps the most recent output of each session in a bounded buffer
+(256 KiB in version 1). `attach` with `fromSeq: N` means "I already have
+everything before N". The host replies `attached` with `replayFrom`, the
+first `seq` it is about to send, then replays the buffered stream messages
+from there, then continues live:
+
+- `fromSeq` omitted: replay everything still buffered.
+- `fromSeq` older than the buffer: replay the whole buffer and set
+  `truncated: true`; the client should reset its terminal before writing.
+- `fromSeq` newer than `lastSeq + 1`: treated as `lastSeq + 1`.
+
+A client sees no gaps or duplicates within one attachment. This is the hook
+for resumable sessions: a later version can keep a larger or persistent
+buffer without changing the messages.
+
+## Threat model
+
+Pairing gives the phone full control of a terminal on the host, under the
+host user's account. Treat a paired device key like an SSH key with no
+passphrase.
+
+### Assets
+
+- The ability to run commands on the host (via `create` and `input`).
+- Terminal output, which may contain source code, secrets printed by tools,
+  and agent transcripts.
+- The host static secret key, device secret keys, and live pairing tokens.
+
+### Attackers considered
+
+| Attacker | Can | Protection |
+| --- | --- | --- |
+| Passive network observer on the LAN | Read all traffic | Noise encryption; forward secrecy from `ee` and `se`. Recording traffic and later stealing the host or device static key does not decrypt past sessions. |
+| Active network attacker (ARP or DNS spoofing, rogue Wi-Fi) | Modify, drop, replay, inject, impersonate either side | The phone pins the host static key from the QR code, so an impostor host fails message 2 (`host_auth_failed`). The host only accepts device keys it paired, so an impostor phone gets `unknown_device`. Transport messages use counter nonces, so replayed, reordered, or modified frames fail decryption and end the connection. |
+| Someone who photographs the QR code after the user paired | Use the token | Tokens are single-use and consumed before message 2. |
+| Someone who photographs the QR code before the user pairs | Pair their own device | Mitigated only by the 5-minute expiry and `sotdae-host pair` printing the paired device's name; check `sotdae-host devices list` and revoke unknown devices. Do not show the QR code in screen shares. |
+| Attacker replaying a captured message 1 | Re-send a pairing attempt or a connection | A pairing token is already consumed, so the host answers `pairing_invalid`. For `connect`, the host answers message 2, which only the holder of the device's ephemeral secret can decrypt, and does nothing else until it receives a valid `hello` transport message. |
+| Attacker guessing tokens | Brute force | 256-bit tokens, checked inside the encrypted message 1, so nothing can be guessed offline. |
+| Lost or stolen phone | Use the stored device key | `sotdae-host devices revoke <id>` removes the key and closes its live connections (4009). The device key is in the OS secure store. |
+| Web page in a browser on the LAN or the host | Open a WebSocket to the host port | Cannot complete the handshake without a paired device key. |
+| Other local users on the host | Read state files, use the control socket | State directory 0700, files 0600, control socket inside it. |
+
+### Out of scope
+
+- A compromised host account or a compromised phone OS. Either one already
+  has what Sotdae protects.
+- Denial of service on the LAN. The host limits pending handshakes and frame
+  sizes but cannot stop a flood.
+- Traffic analysis: connection timing and message sizes are visible.
+- Identity hiding for the device: IK encrypts the device's static key to the
+  host's key, but an attacker who later steals the host secret key can learn
+  which devices connected in recorded traffic.
+- Reaching the host from outside the LAN. A relay is planned (see
+  [roadmap](roadmap.md)) and will keep this end-to-end channel inside it.
+
+### Logging
+
+Neither side logs keys, tokens, pairing URIs, input, or output. The host logs
+device names, device key fingerprints, addresses, and session lifecycle
+events.

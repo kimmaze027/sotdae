@@ -1,5 +1,6 @@
 packages:
   - apps/*
+  - packages/*
 
 overrides:
   # Expo SDK 58's @expo/fingerprint asks for minimatch ^10, which has no fix

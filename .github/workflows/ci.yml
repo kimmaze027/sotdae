@@ -32,6 +32,8 @@ jobs:
         run: pnpm typecheck
       - name: Lint
         run: pnpm lint
+      - name: Test
+        run: pnpm test
       - name: License check
         run: pnpm license:check
       - name: Third-party notices are up to date
