@@ -339,7 +339,7 @@ class Connection {
           // Version 1 clients cannot decode agent events.
           agent: this.version >= AGENT_PROTOCOL_VERSION && (message.streams?.includes('agent') ?? false),
         };
-        const attachment = sessions.attach(message.sessionId, message.fromSeq, (event) => this.sendStream(event, streams));
+        const attachment = sessions.attach(message.sessionId, message.fromSeq, (event) => this.sendStream(event, streams), streams);
         this.attachments.set(message.sessionId, attachment);
         this.send({
           t: 'attached',

@@ -128,10 +128,14 @@ export interface SessionManagerOptions {
   spawn?: SpawnPty;
   env?: Record<string, string>;
   defaultCwd: string;
-  /** Bytes kept per session for replay, counting EVENT_OVERHEAD_BYTES per message. */
+  /** Terminal output bytes kept per session for replay, counting EVENT_OVERHEAD_BYTES per message. */
   bufferBytes?: number;
-  /** Messages kept per session for replay. */
+  /** Terminal output messages kept per session for replay. */
   bufferEvents?: number;
+  /** Agent event bytes kept per session for replay, apart from terminal output. */
+  agentBufferBytes?: number;
+  /** Agent events kept per session for replay. */
+  agentBufferEvents?: number;
   /** Time output is held to merge it with output that follows. */
   coalesceMs?: number;
   maxSessions?: number;
@@ -145,6 +149,8 @@ export interface SessionManagerOptions {
 
 export const DEFAULT_BUFFER_BYTES = 256 * 1024;
 export const DEFAULT_BUFFER_EVENTS = 4096;
+export const DEFAULT_AGENT_BUFFER_BYTES = 1024 * 1024;
+export const DEFAULT_AGENT_BUFFER_EVENTS = 8192;
 /**
  * What one buffered message costs beyond its payload: the event object in
  * memory, and the frame and JSON around it when it is replayed.
@@ -196,10 +202,58 @@ function displayCommand(command: readonly string[]): string[] {
 
 type Listener = (event: StreamEvent) => void;
 
-interface BufferLimits {
+/** Which streams an attachment replays and receives. */
+export interface Streams {
+  terminal: boolean;
+  agent: boolean;
+}
+
+interface Limits {
   bytes: number;
   events: number;
+}
+
+interface BufferLimits {
+  terminal: Limits;
+  agent: Limits;
   coalesceMs: number;
+}
+
+/**
+ * The newest messages of one stream, bounded by count and by bytes. Each
+ * stream has its own, so a busy terminal never pushes the conversation out
+ * of the replay.
+ */
+class Replay {
+  readonly events: StreamEvent[] = [];
+  /** What each event counts against the byte limit, in the same order. */
+  private readonly costs: number[] = [];
+  private bytes = 0;
+  /** Every message of this stream from this sequence number on is kept. */
+  coveredFrom = 1;
+  private readonly limits: Limits;
+
+  constructor(limits: Limits) {
+    this.limits = limits;
+  }
+
+  push(event: StreamEvent): void {
+    const cost = eventCost(event);
+    this.events.push(event);
+    this.costs.push(cost);
+    this.bytes += cost;
+    // Keep at least the newest event, even if it alone exceeds the limit.
+    while ((this.bytes > this.limits.bytes || this.events.length > this.limits.events) && this.events.length > 1) {
+      this.coveredFrom = this.events.shift()!.seq + 1;
+      this.bytes -= this.costs.shift()!;
+    }
+  }
+
+  from(seq: number): StreamEvent[] {
+    let start = this.events.length;
+    while (start > 0 && this.events[start - 1]!.seq >= seq) start--;
+    return this.events.slice(start);
+  }
 }
 
 class Session {
@@ -216,10 +270,10 @@ class Session {
   lastSeq = 0;
   readonly pty: PtyProcess;
   readonly listeners = new Set<Listener>();
-  readonly buffer: StreamEvent[] = [];
-  /** What each buffered event counts against the byte limit, in the same order. */
-  private readonly costs: number[] = [];
-  private bufferedBytes = 0;
+  /** Terminal output and `exit`, for replay. */
+  readonly terminalReplay: Replay;
+  /** Agent events and `exit`, for replay. */
+  readonly agentReplay: Replay;
   agent: AgentInfo | undefined;
   /** Carries out phone requests while the agent integration runs. */
   driver: AgentDriver | undefined;
@@ -254,6 +308,8 @@ class Session {
     this.rows = init.rows;
     this.pty = init.pty;
     this.limits = init.limits;
+    this.terminalReplay = new Replay(init.limits.terminal);
+    this.agentReplay = new Replay(init.limits.agent);
     this.log = init.log;
   }
 
@@ -306,15 +362,8 @@ class Session {
   }
 
   emit(event: StreamEvent): void {
-    const cost = eventCost(event);
-    this.buffer.push(event);
-    this.costs.push(cost);
-    this.bufferedBytes += cost;
-    // Keep at least the newest event, even if it alone exceeds the limit.
-    while ((this.bufferedBytes > this.limits.bytes || this.buffer.length > this.limits.events) && this.buffer.length > 1) {
-      this.buffer.shift();
-      this.bufferedBytes -= this.costs.shift()!;
-    }
+    if (event.t !== 'agent') this.terminalReplay.push(event);
+    if (event.t !== 'output') this.agentReplay.push(event);
     for (const listener of this.listeners) {
       try {
         listener(event);
@@ -337,9 +386,34 @@ function eventCost(event: StreamEvent): number {
   }
 }
 
+/** Merges two lists ordered by `seq`; `exit` is in both and kept once. */
+function mergeBySeq(a: StreamEvent[], b: StreamEvent[]): StreamEvent[] {
+  if (a.length === 0) return b;
+  if (b.length === 0) return a;
+  const out: StreamEvent[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
+    const x = a[i];
+    const y = b[j];
+    if (y === undefined || (x !== undefined && x.seq < y.seq)) {
+      out.push(x!);
+      i++;
+    } else if (x === undefined || y.seq < x.seq) {
+      out.push(y);
+      j++;
+    } else {
+      out.push(x);
+      i++;
+      j++;
+    }
+  }
+  return out;
+}
+
 export interface Attachment {
   info: SessionInfo;
-  /** First sequence number in `replay` (or the next live one when it is empty). */
+  /** Every buffered message of the attached streams from here on is in `replay`. */
   replayFrom: number;
   truncated: boolean;
   replay: StreamEvent[];
@@ -363,8 +437,14 @@ export class SessionManager {
     this.env = options.env ?? sessionEnv(process.env);
     this.defaultCwd = options.defaultCwd;
     this.limits = {
-      bytes: options.bufferBytes ?? DEFAULT_BUFFER_BYTES,
-      events: options.bufferEvents ?? DEFAULT_BUFFER_EVENTS,
+      terminal: {
+        bytes: options.bufferBytes ?? DEFAULT_BUFFER_BYTES,
+        events: options.bufferEvents ?? DEFAULT_BUFFER_EVENTS,
+      },
+      agent: {
+        bytes: options.agentBufferBytes ?? DEFAULT_AGENT_BUFFER_BYTES,
+        events: options.agentBufferEvents ?? DEFAULT_AGENT_BUFFER_EVENTS,
+      },
       coalesceMs: options.coalesceMs ?? DEFAULT_COALESCE_MS,
     };
     this.maxSessions = options.maxSessions ?? 32;
@@ -504,17 +584,23 @@ export class SessionManager {
   }
 
   /**
-   * Replays buffered stream events from `fromSeq` and then delivers live ones
-   * to `listener`. The caller sends the replay right away, before yielding to
-   * the event loop, so no live event can slip between replay and live.
+   * Replays buffered events of `streams` from `fromSeq` and then delivers
+   * every live event to `listener`. The caller sends the replay right away,
+   * before yielding to the event loop, so no live event can slip between
+   * replay and live. `truncated` says that messages of those streams from
+   * `fromSeq` on are gone.
    */
-  attach(id: string, fromSeq: number | undefined, listener: Listener): Attachment {
+  attach(id: string, fromSeq: number | undefined, listener: Listener, streams: Streams = { terminal: true, agent: true }): Attachment {
     const session = this.require(id);
-    const oldest = session.buffer[0]?.seq ?? session.lastSeq + 1;
     const wanted = Math.min(fromSeq ?? 1, session.lastSeq + 1);
-    const replayFrom = Math.max(wanted, oldest);
-    const truncated = wanted < oldest && oldest > 1;
-    const replay = session.buffer.filter((event) => event.seq >= replayFrom);
+    let covered = 1;
+    if (streams.terminal) covered = Math.max(covered, session.terminalReplay.coveredFrom);
+    if (streams.agent) covered = Math.max(covered, session.agentReplay.coveredFrom);
+    const replayFrom = Math.max(wanted, covered);
+    const truncated = wanted < covered;
+    const terminal = streams.terminal ? session.terminalReplay.from(replayFrom) : [];
+    const agent = streams.agent ? session.agentReplay.from(replayFrom) : [];
+    const replay = mergeBySeq(terminal, agent);
     if (session.state === 'running') session.listeners.add(listener);
     return {
       info: session.info(),
