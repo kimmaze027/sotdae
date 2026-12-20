@@ -53,7 +53,11 @@ stops.
 
 Sessions started from the `claude` or `codex` preset also report a
 structured conversation to the phone: messages, tool calls, diffs, and
-approval requests, which can be answered on the phone or in the terminal.
+approval requests. Codex requests can be answered on the phone or in the
+terminal. Claude Code requests show on the phone and are answered in the
+terminal, unless you start the daemon with `--claude-phone-approvals`; then
+the phone can answer too, and a key pressed in the terminal takes the request
+back.
 The daemon starts the CLI with documented options only (Claude Code hook
 settings; Codex `--remote` to an app server the daemon runs) and never reads
 your agent credentials. It checks each CLI's version at startup: Claude Code
@@ -62,7 +66,8 @@ an older CLI the session still runs as a terminal. Details:
 [docs/adapters.md](../../docs/adapters.md).
 
 To try it without an agent account, `node apps/host/demo/codex-demo.ts` runs
-the real Codex CLI against a local scripted model; see
+the real Codex CLI against a local scripted model, with an allow-listed
+environment and only the Codex and shell presets; see
 [docs/adapters.md](../../docs/adapters.md#demo-mode-without-an-agent-account).
 
 ### Push notifications
