@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import type { AgentAdapter, AgentHost } from '../src/agents/adapter.ts';
 import { SessionManager, type StreamEvent } from '../src/sessions.ts';
 import { tempDir } from './helpers.ts';
 
@@ -101,6 +102,44 @@ test('attach replays from a sequence number and reports truncation', async () =>
   const ahead = manager.attach(info.id, last + 50, () => {});
   assert.equal(ahead.replayFrom, last + 1);
   assert.equal(ahead.replay.length, 0);
+  remove();
+});
+
+test('a busy terminal does not push agent events out of the replay', async () => {
+  const { dir, remove } = tempDir();
+  let agentHost: AgentHost | undefined;
+  // Output well past the terminal buffer, after the agent event below.
+  const script = 'setTimeout(() => { for (let i = 0; i < 200; i++) process.stdout.write(`line ${i} ${"x".repeat(40)}\\n`); }, 100); setTimeout(() => {}, 400);';
+  const adapter: AgentAdapter = {
+    kind: 'claude',
+    label: 'Busy agent',
+    executable: 'node',
+    probe: async () => ({ version: '1.0.0' }),
+    launch: (options) => {
+      agentHost = options.host;
+      const driver = { prompt: async () => {}, interrupt: async () => {}, approve: async () => {}, close: () => {} };
+      return { command: [options.executable, '-e', script], env: {}, driver };
+    },
+  };
+  const manager = new SessionManager({ defaultCwd: dir, bufferBytes: 2048, coalesceMs: 0, agents: [{ adapter, probe: { version: '1.0.0' } }] });
+  const info = manager.create({ command: [process.execPath], agent: 'claude', title: 'agent', cols: 80, rows: 24 });
+  agentHost!.emit({ type: 'turn_started', turnId: 't1' });
+  await collect(manager, info.id, (events) => events.some((e) => e.t === 'exit'));
+
+  const agent = manager.attach(info.id, 1, () => {}, { terminal: false, agent: true });
+  assert.equal(agent.truncated, false);
+  assert.deepEqual(agent.replay.map((e) => e.t), ['agent', 'exit']);
+
+  const terminal = manager.attach(info.id, 1, () => {}, { terminal: true, agent: false });
+  assert.equal(terminal.truncated, true);
+  assert.ok(terminal.replay.every((e) => e.t !== 'agent'));
+  assert.equal(terminal.replay.filter((e) => e.t === 'exit').length, 1);
+  assertContiguous(terminal.replay);
+
+  const both = manager.attach(info.id, 1, () => {}, { terminal: true, agent: true });
+  assert.equal(both.truncated, true);
+  assert.equal(both.replayFrom, terminal.replayFrom);
+  assert.deepEqual(both.replay.map((e) => e.seq), terminal.replay.map((e) => e.seq));
   remove();
 });
 
