@@ -274,9 +274,9 @@ The host keeps the most recent output of each session in a bounded buffer
 (in version 1, 256 KiB counting 64 bytes of overhead per message, and at
 most 4096 messages). It merges output that arrives within a few
 milliseconds into one message. `attach` with `fromSeq: N` means "I already have
-everything before N". The host replies `attached` with `replayFrom`, the
-first `seq` it is about to send, then replays the buffered stream messages
-from there, then continues live:
+everything before N". The host replies `attached` with `replayFrom`: every
+buffered message of the attached streams from that `seq` on follows. It then
+replays them and continues live:
 
 - `fromSeq` omitted: replay everything still buffered.
 - `fromSeq` older than the buffer: replay the whole buffer and set
@@ -323,9 +323,10 @@ A version 1 client ignores the new fields, as it ignores every unknown field.
 
 `seq` comes from the session's counter (see above), so agent events and
 terminal output have one order. `attach` with `streams` including `agent`
-replays buffered agent events from `fromSeq` like output. A host should
-buffer agent events apart from terminal output, so that a busy terminal does
-not push the conversation out of the replay.
+replays buffered agent events from `fromSeq` like output. The host buffers
+agent events apart from terminal output (1 MiB and at most 8192 events per
+session), so a busy terminal does not push the conversation out of the
+replay; `truncated` refers only to the streams attached.
 
 | `event.type` | Fields | Meaning |
 | --- | --- | --- |
@@ -390,6 +391,9 @@ passphrase.
 - Terminal output, which may contain source code, secrets printed by tools,
   and agent transcripts.
 - The host static secret key, device secret keys, and live pairing tokens.
+- Agent conversations, diffs, and approval decisions (version 2), which carry
+  the same content as the terminal and the same power: approving a command
+  runs it.
 
 ### Attackers considered
 
@@ -404,6 +408,9 @@ passphrase.
 | Lost or stolen phone | Use the stored device key | `sotdae-host devices revoke <id>` asks the running daemon to remove the key and close its live connections (encrypted `revoked` error, then 4009) in one step. The device key is in the OS secure store. |
 | Web page in a browser on the LAN or the host | Open a WebSocket to the host port | Cannot complete the handshake without a paired device key. |
 | Other local users on the host | Read state files, use the control socket | State directory 0700, files 0600, control socket inside it. |
+| Other local processes on the host | Post fake Claude Code hook events (a fake conversation or approval card) to the loopback hook endpoint | Each session's hook URL needs a random 256-bit bearer token, passed to Claude Code in the environment (not the argv) and compared in constant time; anything else gets 404. A process running as the same user can read that environment, but it can already type into the terminal. |
+| Other local users, against the Codex bridge | Connect to the session's Unix socket and drive Codex | The socket is inside the 0700 state directory, or a fresh 0700 temporary directory. |
+| Push services (Expo, FCM, APNs) | See notification metadata | Payloads hold only an event type and opaque host and session ids; see [privacy.md](privacy.md). |
 
 ### Out of scope
 
@@ -421,7 +428,7 @@ passphrase.
 
 ### Logging
 
-Neither side logs keys, tokens, pairing URIs, input, or output. The host logs
-device names (escaped), device key fingerprints, addresses, and session
-lifecycle events; for a session started from an argv it logs the program
-name and the argument count, not the arguments.
+Neither side logs keys, tokens, pairing URIs, input, output, agent events, or
+push tokens. The host logs device names (escaped), device key fingerprints,
+addresses, and session lifecycle events; for a session started from an argv
+it logs the program name and the argument count, not the arguments.

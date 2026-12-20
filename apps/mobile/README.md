@@ -58,6 +58,39 @@ adb shell am start -a android.intent.action.VIEW -d "'sotdae://pair?…'"   # An
 xcrun simctl openurl booted 'sotdae://pair?…'                            # iOS simulator
 ```
 
+## Chat
+
+Sessions started from a `claude` or `codex` preset open in the chat: the
+conversation, tool calls (tap to expand the result), file changes (tap to open
+the diff, with per-file navigation and syntax highlighting), and approval
+cards with the agent's own choices. The composer sends the next prompt; Stop
+interrupts the turn. **Terminal** in the header opens the same session's
+terminal, and **Chat** there comes back. When the host could not start the
+agent integration (for example a CLI too old), the session opens in the
+terminal and the session list says why.
+
+## Push notifications
+
+The app can be told when an agent waits for an approval or ends a turn while
+the app is not connected. What the notifications contain and who can see
+them: [docs/privacy.md](../../docs/privacy.md).
+
+Push needs values that belong to whoever publishes the build, read from the
+environment by `app.config.js` at build time; none of them is committed:
+
+| Variable | What |
+| --- | --- |
+| `SOTDAE_EAS_PROJECT_ID` | The EAS project id that Expo push tokens are issued for (`eas init`). |
+| `SOTDAE_GOOGLE_SERVICES_FILE` | Path to the Firebase `google-services.json` for the Android package `io.github.kimmaze027.sotdae`. The FCM service account key goes into the EAS project's credentials (`eas credentials`), not into the app. |
+
+iOS additionally needs an APNs key in the EAS project's credentials. Without
+these values the app builds and runs, and the **Alerts** button says push is
+not set up in this build.
+
+Mute a computer with **Alerts** on its session list, or one session with
+**Alerts** in its chat header. Tapping a notification opens that session's
+chat.
+
 ## Terminal
 
 `scripts/build-terminal-html.mjs` inlines `@xterm/xterm`, `@xterm/addon-fit`,

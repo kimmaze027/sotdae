@@ -11,9 +11,11 @@ carved bird that keeps watch. The app does the same for the coding agents
 (such as Claude Code or Codex) that you run on your own machines: see what
 they are doing from your phone and answer when they need you.
 
-> **Status: pre-alpha.** Milestone 1 works on a LAN: pair a phone with a
-> computer, start sessions, and use their terminals. There is no release and
-> no stable interface yet. See the [roadmap](docs/roadmap.md).
+> **Status: pre-alpha.** On a LAN: pair a phone with a computer, start
+> sessions, and use their terminals; Claude Code and Codex sessions also show
+> as a chat with tool calls, diffs, and approvals you can answer from the
+> phone, with push notifications. There is no release and no stable interface
+> yet. See the [roadmap](docs/roadmap.md).
 
 ## Getting started
 
@@ -80,6 +82,18 @@ running when the phone disconnects. Remove a phone with
   <img src="docs/images/m1-terminal.png" alt="A bash session with the keyboard and the extra-keys row" width="200">
 </p>
 
+A `claude` or `codex` session opens as a chat. Approve the agent's requests
+on the phone or in the terminal, whichever comes first; **Terminal** in the
+header switches to the raw terminal. What Sotdae sends where:
+[docs/privacy.md](docs/privacy.md). How agents are connected:
+[docs/adapters.md](docs/adapters.md).
+
+<p>
+  <img src="docs/images/m2-approval.png" alt="A Codex session in the chat view asking to approve a command" width="200">
+  <img src="docs/images/m2-chat.png" alt="The finished turn with a command, an approved file change, and the agent's reply" width="200">
+  <img src="docs/images/m2-diff.png" alt="The diff of one changed file with syntax highlighting" width="200">
+</p>
+
 ## Configuration
 
 The app reads no environment variables yet. When it does, each variable is
@@ -95,12 +109,14 @@ apps/mobile/        Expo app (iOS, Android), TypeScript
 packages/protocol/  Wire protocol, Noise handshake, and client, shared by both
 assets/             Brand sources: logo.svg, favicon.svg, and derived rasters
 scripts/            License, notices, DCO, and brand-asset scripts
-docs/               Architecture, protocol, roadmap, licensing
+docs/               Architecture, protocol, adapters, privacy, roadmap, licensing
 license-policy.json Dependency license policy (see docs/licensing.md)
 ```
 
 Components, data flow, and trust boundaries: [docs/architecture.md](docs/architecture.md).
 Wire format, handshake, and threat model: [docs/protocol.md](docs/protocol.md).
+Agent integrations: [docs/adapters.md](docs/adapters.md). Push notifications
+and what leaves the computer: [docs/privacy.md](docs/privacy.md).
 
 ## Development
 
