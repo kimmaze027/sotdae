@@ -5,7 +5,7 @@ import { SotdaeClient, generateKeyPair, type ClientEvent, type KeyPair, type Soc
 import { DeviceStore } from '../src/devices.ts';
 import { silentLogger } from '../src/log.ts';
 import { PairingTokens } from '../src/pairing.ts';
-import { HostServer } from '../src/server.ts';
+import { HostServer, type HostServerOptions } from '../src/server.ts';
 import { SessionManager } from '../src/sessions.ts';
 import { ensureStateDir, paths } from '../src/state.ts';
 
@@ -27,7 +27,9 @@ export interface TestHost {
   close: () => Promise<void>;
 }
 
-export async function startTestHost(options: { now?: () => number } = {}): Promise<TestHost> {
+type ServerLimits = Pick<HostServerOptions, 'maxPendingConnections' | 'maxPendingPerAddress' | 'closeTimeoutMs' | 'handshakeTimeoutMs'>;
+
+export async function startTestHost(options: { now?: () => number; server?: ServerLimits } = {}): Promise<TestHost> {
   const { dir, remove } = tempDir();
   ensureStateDir(dir);
   const hostKey = generateKeyPair();
@@ -47,6 +49,7 @@ export async function startTestHost(options: { now?: () => number } = {}): Promi
     ],
     log: silentLogger,
     handshakeTimeoutMs: 2000,
+    ...options.server,
   });
   const address = await server.listen(0, '127.0.0.1');
   return {

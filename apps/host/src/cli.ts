@@ -1,10 +1,12 @@
 // `sotdae-host` command line.
 import { parseArgs } from 'node:util';
 import QRCode from 'qrcode';
+import { escapeUnprintable, isPrintable } from '@sotdae/protocol';
 import { DaemonNotRunningError, controlRequest, type ControlMessage, type DaemonStatus, type PairingInfo } from './control.ts';
 import { DEFAULT_PORT, HOST_VERSION, startDaemon } from './daemon.ts';
 import { DeviceStore } from './devices.ts';
 import { consoleLogger } from './log.ts';
+import { MAX_HOST_NAME } from './network.ts';
 import { defaultStateDir, ensureStateDir, paths } from './state.ts';
 
 const USAGE = `Usage: sotdae-host <command> [options]
@@ -22,6 +24,7 @@ Options:
   start:
     --port <port>       TCP port (default: ${DEFAULT_PORT}).
     --listen <address>  Address to listen on (default: 0.0.0.0, all IPv4 interfaces).
+    --name <name>       Host name shown on the phone (default: this computer's name).
   pair:
     --ttl <seconds>     How long the code stays valid (default: 300).
     --address <addr>    Address the phone should use; repeat for several.
@@ -43,9 +46,9 @@ function formatTime(ms: number | null): string {
   return ms === null ? 'never' : new Date(ms).toLocaleString();
 }
 
-async function start(stateDir: string, port: number, listen: string): Promise<void> {
+async function start(stateDir: string, port: number, listen: string, hostName: string | undefined): Promise<void> {
   const log = consoleLogger();
-  const daemon = await startDaemon({ stateDir, port, listen, log });
+  const daemon = await startDaemon({ stateDir, port, listen, log, ...(hostName === undefined ? {} : { hostName }) });
   let stopping = false;
   const stop = async (signal: string) => {
     if (stopping) return;
@@ -82,7 +85,7 @@ async function pair(stateDir: string, ttlSeconds: number, addresses: string[], s
     const qr = await QRCode.toString(info.uri, { type: 'terminal', small: true, errorCorrectionLevel: 'M' });
     const expires = new Date(info.expiresAt).toLocaleTimeString();
     process.stdout.write(
-      `\nScan with the Sotdae app to pair with ${info.hostName} (${info.hostId}).\n\n${qr}\n` +
+      `\nScan with the Sotdae app to pair with ${escapeUnprintable(info.hostName)} (${info.hostId}).\n\n${qr}\n` +
         `Addresses: ${info.addresses.join(', ')}  port ${info.port}\n` +
         `The code works once and expires at ${expires}. Anyone who sees it can pair; do not share it.\n`,
     );
@@ -101,7 +104,8 @@ async function pair(stateDir: string, ttlSeconds: number, addresses: string[], s
   }
   const result = outcome as ControlMessage | null;
   if (result && 'event' in result && result.event === 'paired') {
-    process.stdout.write(`\nPaired "${result.device.name}" (device ${result.device.id}).\n`);
+    // The name is the phone's choice; the id is the fingerprint of its key, which the app shows too.
+    process.stdout.write(`\nPaired "${escapeUnprintable(result.device.name)}" (device ${result.device.id}).\n`);
   } else if (result && 'event' in result && result.event === 'expired') {
     fail('The pairing code expired. Run `sotdae-host pair` again.');
   } else if (!pairing) {
@@ -123,26 +127,32 @@ function listDevices(stateDir: string, json: boolean): void {
   }
   for (const device of devices) {
     process.stdout.write(
-      `${device.id}  ${device.name}\n    paired ${formatTime(device.pairedAt)}, last seen ${formatTime(device.lastSeenAt)}\n`,
+      `${device.id}  ${escapeUnprintable(device.name)}\n    paired ${formatTime(device.pairedAt)}, last seen ${formatTime(device.lastSeenAt)}\n`,
     );
   }
 }
 
 async function revokeDevice(stateDir: string, id: string): Promise<void> {
-  const removed = new DeviceStore(paths(stateDir).devices).revoke(id);
-  if (!removed) fail(`No paired device matches "${id}".`);
-  process.stdout.write(`Revoked "${removed.name}" (${removed.id}).\n`);
-  const request = controlRequest(paths(stateDir).controlSocket, { op: 'revoked', deviceId: removed.id }, (message) => {
-    if ('ok' in message && message.ok && 'disconnected' in message && message.disconnected > 0) {
-      process.stdout.write(`Closed ${message.disconnected} live connection(s).\n`);
-    }
-    return true;
-  });
+  // A running daemon is the only writer of the devices file; see devices.ts.
+  let answer: ControlMessage | null = null;
   try {
-    await request.done;
+    await controlRequest(paths(stateDir).controlSocket, { op: 'revoke', device: id }, (message) => {
+      answer = message;
+      return true;
+    }).done;
   } catch (error) {
     if (!(error instanceof DaemonNotRunningError)) throw error;
+    const removed = new DeviceStore(paths(stateDir).devices).revoke(id);
+    if (!removed) fail(`No paired device matches "${id}".`);
+    process.stdout.write(`Revoked "${escapeUnprintable(removed.name)}" (${removed.id}).\n`);
+    return;
   }
+  const result = answer as ControlMessage | null;
+  if (!result || !('ok' in result)) fail('No answer from the daemon.');
+  if (!result.ok) fail(result.error);
+  if (!('revoked' in result)) fail('Unexpected answer from the daemon.');
+  process.stdout.write(`Revoked "${escapeUnprintable(result.revoked.name)}" (${result.revoked.id}).\n`);
+  if (result.disconnected > 0) process.stdout.write(`Closed ${result.disconnected} live connection(s).\n`);
 }
 
 async function status(stateDir: string): Promise<void> {
@@ -177,6 +187,7 @@ async function main(argv: string[]): Promise<void> {
       'state-dir': { type: 'string' },
       port: { type: 'string' },
       listen: { type: 'string' },
+      name: { type: 'string' },
       ttl: { type: 'string' },
       address: { type: 'string', multiple: true },
       uri: { type: 'boolean' },
@@ -201,7 +212,11 @@ async function main(argv: string[]): Promise<void> {
     case 'start': {
       const port = Number(values.port ?? DEFAULT_PORT);
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw new UsageError('--port must be 0-65535');
-      return start(stateDir, port, values.listen ?? '0.0.0.0');
+      const name = values.name;
+      if (name !== undefined && (name.trim().length === 0 || name.length > MAX_HOST_NAME || !isPrintable(name))) {
+        throw new UsageError(`--name must be 1-${MAX_HOST_NAME} printable characters`);
+      }
+      return start(stateDir, port, values.listen ?? '0.0.0.0', name?.trim());
     }
     case 'pair': {
       const ttl = Number(values.ttl ?? 300);
