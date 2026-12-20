@@ -3,11 +3,14 @@
 import { isAbsolute, relative } from 'node:path';
 import {
   MAX_AGENT_TEXT,
+  MAX_APPROVAL_DETAIL,
   MAX_DIFF_TEXT,
   MAX_SUMMARY_TEXT,
   chunkText,
   cleanName,
   clip,
+  type ApprovalChoice,
+  type ApprovalEvent,
   type DiffEvent,
   type MessageEvent,
 } from '@sotdae/protocol';
@@ -24,6 +27,33 @@ export function summarize(text: string, keep: 'start' | 'end' = 'start'): { text
   let start = text.length - MAX_SUMMARY_TEXT;
   if (/[\uDC00-\uDFFF]/.test(text[start]!)) start++;
   return { text: text.slice(start), truncated: true };
+}
+
+/**
+ * An approval whose `detail` is the agent's text exactly. When that text had
+ * to be cut, or `incomplete` says something the phone needs to review it (such
+ * as the diff of the change) was cut, only deny choices stay: nobody approves
+ * what they could not read.
+ */
+export function approvalEvent(init: {
+  id: string;
+  toolId?: string | undefined;
+  title: string;
+  detail: string;
+  incomplete?: boolean;
+  choices: ApprovalChoice[];
+}): ApprovalEvent {
+  const { text, truncated } = clip(init.detail, MAX_APPROVAL_DETAIL);
+  const cut = truncated || init.incomplete === true;
+  return {
+    type: 'approval',
+    id: init.id,
+    ...(init.toolId === undefined ? {} : { toolId: init.toolId }),
+    title: init.title,
+    detail: text,
+    truncated: cut,
+    choices: cut ? init.choices.filter((choice) => choice.kind === 'deny') : init.choices,
+  };
 }
 
 /** Any value as short text: strings as they are, everything else as JSON. */

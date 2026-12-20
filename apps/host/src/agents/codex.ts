@@ -8,19 +8,21 @@
 // on the way, so the terminal interface works exactly as it would alone.
 //
 // Approvals: the app server asks the terminal interface; the daemon shows the
-// same request on the phone. Whichever answers first wins: a phone's answer
-// goes to the app server, which then tells the terminal the request is
-// resolved, and a later answer from the other side is dropped.
+// same request on the phone. Both answers pass through the daemon, so it
+// decides which came first: a phone's answer goes to the app server, which
+// then tells the terminal interface the request is resolved
+// (`serverRequest/resolved`), and a later answer from the other side is
+// dropped.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync, unlinkSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AgentEvent, ApprovalChoice, ToolEvent } from '@sotdae/protocol';
+import { MAX_CHOICE_SCOPE, type AgentEvent, type ApprovalChoice, type ToolEvent } from '@sotdae/protocol';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { AgentError, type AgentAdapter, type AgentDriver, type AgentHost, type AgentLaunch, type LaunchOptions, type ProbeResult } from './adapter.ts';
 import { Approvals } from './approvals.ts';
-import { asText, diffEvent, displayPath, label, messageEvents, summarize, wholeFileHunk } from './text.ts';
+import { approvalEvent, asText, diffEvent, displayPath, label, messageEvents, summarize, wholeFileHunk } from './text.ts';
 import { capture, parseVersion } from './version.ts';
 
 /** How long a request the daemon makes of the app server may take. */
@@ -70,13 +72,29 @@ const TOOL_STATUS: Record<string, ToolEvent['status']> = {
   declined: 'declined',
 };
 
-const DECISION_LABELS: Record<string, { label: string; kind: ApprovalChoice['kind'] }> = {
-  accept: { label: 'Yes', kind: 'approve' },
-  acceptForSession: { label: 'Yes, for this session', kind: 'other' },
-  acceptWithExecpolicyAmendment: { label: "Yes, and don't ask again", kind: 'other' },
-  applyNetworkPolicyAmendment: { label: 'Yes, and allow this host', kind: 'other' },
-  decline: { label: 'No', kind: 'deny' },
-  cancel: { label: 'No, and stop', kind: 'deny' },
+/**
+ * The decisions the app server guide documents, as phone choices. `scope`
+ * says what a decision changes beyond this request; a decision whose scope
+ * cannot be shown is not offered.
+ */
+const DECISIONS: Record<string, (value: unknown) => Omit<ApprovalChoice, 'id'> | null> = {
+  accept: () => ({ label: 'Yes', kind: 'approve' }),
+  acceptForSession: () => ({
+    label: 'Yes, for this session',
+    kind: 'other',
+    scope: 'Also allows matching requests for the rest of this Codex session.',
+  }),
+  acceptWithExecpolicyAmendment: (value) => {
+    const prefix = record(value).execpolicy_amendment;
+    if (!Array.isArray(prefix) || prefix.length === 0 || !prefix.every((part) => typeof part === 'string')) return null;
+    return {
+      label: "Yes, and don't ask again",
+      kind: 'other',
+      scope: `Saves a Codex rule that runs commands starting with ${JSON.stringify(prefix)} without asking.`,
+    };
+  },
+  decline: () => ({ label: 'No', kind: 'deny' }),
+  cancel: () => ({ label: 'No, and stop', kind: 'deny' }),
 };
 
 const FILE_CHANGE_DECISIONS = ['accept', 'acceptForSession', 'decline', 'cancel'];
@@ -98,8 +116,8 @@ export class CodexSession implements AgentDriver {
   private readonly own = new Map<string, { resolve: (result: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   /** Agent message items that streamed deltas. */
   private readonly streamed = new Set<string>();
-  /** Files of file-change items, for approval details. */
-  private readonly changes = new Map<string, string[]>();
+  /** Files of file-change items, for approval details, and whether a diff of them was cut. */
+  private readonly changes = new Map<string, { paths: string[]; cut: boolean }>();
   private thread: string | null = null;
   private turn: string | null = null;
   private nextOwn = 1;
@@ -240,6 +258,9 @@ export class CodexSession implements AgentDriver {
         const turnId = str(turn.id) ?? null;
         if (turnId === this.turn) this.turn = null;
         this.settleOpen();
+        // The terminal interface cannot still be answering a request of a
+        // finished turn, so nothing is left to drop.
+        this.answeredByPhone.clear();
         const error = str(record(turn.error).message);
         return this.host.emit({
           type: 'turn_finished',
@@ -293,13 +314,12 @@ export class CodexSession implements AgentDriver {
         return;
       }
       case 'commandExecution':
-        return this.tool(id, 'shell', commandTitle(item), item, commandResult(item));
+        return this.tool(id, 'shell', str(item.command) ?? '', item, commandResult(item));
       case 'fileChange': {
         const changes = (Array.isArray(item.changes) ? item.changes : []).map(record);
-        const paths = changes.map((c) => displayPath(this.cwd, str(record(c.kind).move_path) ?? str(c.path) ?? '?'));
-        this.changes.set(id, paths);
-        if (completed) this.changes.delete(id);
-        this.tool(id, 'apply_patch', paths.join(', '), item, '');
+        const paths = changes.map((c) => str(record(c.kind).move_path) ?? str(c.path) ?? '?');
+        this.tool(id, 'apply_patch', paths.map((p) => displayPath(this.cwd, p)).join(', '), item, '');
+        let cut = false;
         for (const change of changes) {
           const kind = record(change.kind);
           const from = str(change.path) ?? '?';
@@ -307,16 +327,18 @@ export class CodexSession implements AgentDriver {
           const path = displayPath(this.cwd, to ?? from);
           const diff = str(change.diff) ?? '';
           const type = str(kind.type);
-          this.host.emit(
-            diffEvent({
-              id: `${id}:${displayPath(this.cwd, from)}`,
-              toolId: id,
-              path,
-              change: type === 'add' ? 'add' : type === 'delete' ? 'delete' : to ? 'rename' : 'modify',
-              unified: type === 'add' ? wholeFileHunk(diff, '+') : type === 'delete' ? wholeFileHunk(diff, '-') : diff,
-            }),
-          );
+          const event = diffEvent({
+            id: `${id}:${displayPath(this.cwd, from)}`,
+            toolId: id,
+            path,
+            change: type === 'add' ? 'add' : type === 'delete' ? 'delete' : to ? 'rename' : 'modify',
+            unified: type === 'add' ? wholeFileHunk(diff, '+') : type === 'delete' ? wholeFileHunk(diff, '-') : diff,
+          });
+          cut ||= event.truncated;
+          this.host.emit(event);
         }
+        if (completed) this.changes.delete(id);
+        else this.changes.set(id, { paths, cut });
         return;
       }
       case 'mcpToolCall':
@@ -348,33 +370,62 @@ export class CodexSession implements AgentDriver {
     const approvalId = `r${this.nextApproval++}`;
     const results = new Map<string, unknown>();
     const choices: ApprovalChoice[] = [];
+    const offer = (decision: unknown) => {
+      const key = typeof decision === 'string' ? decision : Object.keys(record(decision))[0];
+      const make = key === undefined ? undefined : DECISIONS[key];
+      const choice = make?.(typeof decision === 'string' ? undefined : record(decision)[key!]);
+      if (!choice || (choice.scope !== undefined && choice.scope.length > MAX_CHOICE_SCOPE)) return;
+      const choiceId = `d${choices.length}`;
+      choices.push({ id: choiceId, ...choice });
+      results.set(choiceId, { decision });
+    };
     let title: string;
     let detail: string;
+    // Set when the phone cannot be shown what it would approve.
+    let incomplete = false;
     const itemId = str(params.itemId);
     switch (method) {
       case 'item/commandExecution/requestApproval': {
-        title = params.kind === 'writeStdin' ? 'Send input to a running command?' : 'Run this command?';
-        detail = [commandTitle(params), str(params.reason)].filter(Boolean).join('\n\n');
-        const decisions = Array.isArray(params.availableDecisions) ? params.availableDecisions : FILE_CHANGE_DECISIONS;
-        for (const decision of decisions.slice(0, 8)) {
-          const key = typeof decision === 'string' ? decision : Object.keys(record(decision))[0];
-          const known = key === undefined ? undefined : DECISION_LABELS[key];
-          if (!known) continue;
-          const choiceId = `d${choices.length}`;
-          choices.push({ id: choiceId, label: known.label, kind: known.kind });
-          results.set(choiceId, { decision });
+        const network = record(params.networkApprovalContext);
+        const reason = oneLine(str(params.reason));
+        const cwd = str(params.cwd);
+        if (params.networkApprovalContext !== undefined && params.networkApprovalContext !== null) {
+          // The guide: a network prompt is about the destination, not the command.
+          title = 'Allow network access?';
+          detail = [`Host: ${str(network.host) ?? '?'}`, `Protocol: ${str(network.protocol) ?? '?'}`, reason && `Reason: ${reason}`]
+            .filter(Boolean)
+            .join('\n');
+          incomplete = str(network.host) === undefined;
+        } else {
+          title = params.kind === 'writeStdin' ? 'Send input to a running command?' : 'Run this command?';
+          // The command that runs, as the app server sent it; not the parsed
+          // `commandActions`, which can leave out pipes, redirections, and more.
+          const command = str(params.command);
+          detail = [command ?? '(Codex did not send the command)', '', cwd && `Directory: ${cwd}`, reason && `Reason: ${reason}`]
+            .filter((line) => line !== undefined)
+            .join('\n')
+            .trimEnd();
+          incomplete = command === undefined;
         }
+        const decisions = Array.isArray(params.availableDecisions) ? params.availableDecisions : ['accept', 'acceptForSession', 'decline', 'cancel'];
+        for (const decision of decisions.slice(0, 8)) offer(decision);
         break;
       }
-      case 'item/fileChange/requestApproval':
+      case 'item/fileChange/requestApproval': {
         title = 'Apply these changes?';
-        detail = [(itemId && this.changes.get(itemId)?.join('\n')) || '', str(params.reason)].filter(Boolean).join('\n\n');
-        for (const decision of FILE_CHANGE_DECISIONS) {
-          const choiceId = `d${choices.length}`;
-          choices.push({ id: choiceId, ...DECISION_LABELS[decision]! });
-          results.set(choiceId, { decision });
-        }
+        const change = itemId === undefined ? undefined : this.changes.get(itemId);
+        const reason = oneLine(str(params.reason));
+        const root = str(params.grantRoot);
+        detail = [
+          ...(change?.paths ?? ['(Codex did not send the changes)']),
+          ...(root ? ['', `Also allows writing under ${root} for the rest of this session.`] : []),
+          ...(reason ? ['', `Reason: ${reason}`] : []),
+        ].join('\n');
+        // The change is reviewed in its diffs.
+        incomplete = change === undefined || change.cut;
+        for (const decision of FILE_CHANGE_DECISIONS) offer(decision);
         break;
+      }
       case 'item/tool/requestUserInput': {
         const questions = (Array.isArray(params.questions) ? params.questions : []).map(record);
         const only = questions[0];
@@ -404,7 +455,7 @@ export class CodexSession implements AgentDriver {
     const key = JSON.stringify(id);
     this.open.set(key, { approvalId, results });
     this.approvals.add(
-      { type: 'approval', id: approvalId, ...(itemId ? { toolId: itemId } : {}), title, detail: summarize(detail).text, choices },
+      approvalEvent({ id: approvalId, toolId: itemId, title, detail, incomplete, choices }),
       (choiceId) => {
         this.open.delete(key);
         this.answeredByPhone.add(key);
@@ -420,11 +471,9 @@ export class CodexSession implements AgentDriver {
   }
 }
 
-function commandTitle(source: Json): string {
-  const actions = (Array.isArray(source.commandActions) ? source.commandActions : [])
-    .map((a) => str(record(a).command))
-    .filter((c): c is string => c !== undefined);
-  return actions.length > 0 ? actions.join(' && ') : (str(source.command) ?? '');
+/** Agent-written text on one line, so it cannot pass for another line of the detail. */
+function oneLine(text: string | undefined): string | undefined {
+  return text?.replace(/\s*[\r\n]+\s*/g, ' ').trim() || undefined;
 }
 
 function commandResult(item: Json): string {

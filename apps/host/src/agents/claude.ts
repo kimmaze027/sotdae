@@ -4,18 +4,35 @@
 // conversation: prompts, assistant text as it is displayed, tool calls with
 // their input and results, permission requests, and turn ends.
 //
-// Approvals: Claude Code runs PermissionRequest hooks alongside its own
-// permission dialog. The daemon holds the hook's HTTP response open until a
-// phone answers; an answer typed in the terminal first wins, and the late hook
-// response is then ignored by Claude Code. Nothing ever waits on the phone.
+// Approvals rely only on what the hooks reference documents: a PermissionRequest
+// hook runs when Claude Code is about to ask for permission, a decision it
+// returns answers the request, and a hook that returns no decision (or times
+// out) leaves the request to Claude Code's own prompt. The reference does not
+// say whether the terminal prompt is shown while the hook runs, so the adapter
+// works either way:
+//
+// - By default the hook returns no decision at once. The phone shows the
+//   request without choices, and it is answered in the terminal.
+// - With phone approvals turned on (`sotdae-host start --claude-phone-approvals`)
+//   the daemon holds the hook until a phone answers. Any key typed into the
+//   session's terminal first takes the request back: the daemon releases the
+//   hook without a decision and withdraws the phone's card, and drops that key
+//   so it cannot answer Claude Code's prompt by accident. The keyboard always
+//   wins, and a phone cannot answer a request after the terminal did. The
+//   hook's status message tells the person at the terminal that a key press
+//   takes over.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { ApprovalChoice, ApprovalEvent, ToolEvent } from '@sotdae/protocol';
-import type { AgentAdapter, AgentDriver, AgentHost, AgentLaunch, LaunchOptions, ProbeResult } from './adapter.ts';
+import { MAX_CHOICE_SCOPE, type ApprovalChoice, type ToolEvent } from '@sotdae/protocol';
+import { AgentError, type AgentAdapter, type AgentDriver, type AgentHost, type AgentLaunch, type LaunchOptions, type ProbeResult } from './adapter.ts';
 import { Approvals } from './approvals.ts';
 import {
+  approvalEvent,
   asText,
   diffEvent,
   displayPath,
@@ -31,7 +48,6 @@ import { capture, compareVersions, parseVersion } from './version.ts';
 
 /** The first release with every hook event the adapter registers (`Interrupt` came last). */
 export const CLAUDE_MIN_VERSION = '2.1.335';
-export const HOOK_TOKEN_ENV = 'SOTDAE_HOOK_TOKEN';
 
 const HOOK_EVENTS = [
   'SessionStart',
@@ -47,11 +63,17 @@ const HOOK_EVENTS = [
   'SessionEnd',
 ] as const;
 
-/** How long Claude Code keeps a PermissionRequest hook open, in seconds. */
+/** How long Claude Code keeps a held PermissionRequest hook open, in seconds. */
 const PERMISSION_TIMEOUT_S = 3600;
+/** Shown by Claude Code while a held PermissionRequest hook runs. */
+const PERMISSION_STATUS = 'Waiting for an answer from the Sotdae app. Press any key to answer here instead.';
+/** How long a session may go without any hook event before it is reported as not reporting. */
+const FIRST_EVENT_TIMEOUT_MS = 60_000;
 /** Hook bodies carry tool results, such as a whole file that was read. */
 const MAX_HOOK_BODY = 32 * 1024 * 1024;
 const FILE_TOOLS: Record<string, true> = { Edit: true, MultiEdit: true, Write: true, NotebookEdit: true };
+/** File tools whose change shows as a planned diff before it is made. */
+const DIFF_TOOLS: Record<string, true> = { Edit: true, MultiEdit: true, Write: true };
 
 type HookEvent = Record<string, unknown> & { hook_event_name: string };
 
@@ -157,9 +179,13 @@ function record(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
-interface PendingApproval {
-  toolUseId: string | undefined;
-  reply: HookReply;
+export interface ClaudeOptions {
+  /**
+   * Hold PermissionRequest hooks so a phone can answer them. Off by default:
+   * the documented interfaces do not say whether Claude Code shows its prompt
+   * in the terminal while a hook runs.
+   */
+  phoneApprovals?: boolean;
 }
 
 interface Question {
@@ -171,31 +197,54 @@ interface Question {
 /** One Claude Code session: turns its hook events into agent events, and carries out phone requests. */
 export class ClaudeSession implements AgentDriver {
   private readonly approvals: Approvals;
-  private readonly pending = new Map<string, PendingApproval>();
-  /** Tool calls seen in PreToolUse that have not finished, by tool_use_id. */
-  private readonly tools = new Map<string, { name: string; input: string }>();
+  /** Held PermissionRequest hooks, by approval id. */
+  private readonly held = new Map<string, HookReply>();
+  /** Tool calls PreToolUse announced that have not finished; `asked` once a request named them. */
+  private readonly tools = new Map<string, { name: string; input: string; diffCut: boolean; asked: boolean }>();
   private turnId: string | null = null;
   private nextApproval = 1;
   private ready = false;
   private readonly host: AgentHost;
   private readonly cwd: string;
+  private readonly phoneApprovals: boolean;
+  private readonly quiet: NodeJS.Timeout;
 
-  constructor(host: AgentHost, cwd: string) {
+  constructor(host: AgentHost, cwd: string, options: ClaudeOptions = {}) {
     this.host = host;
     this.cwd = cwd;
+    this.phoneApprovals = options.phoneApprovals === true;
     this.approvals = new Approvals(host);
+    // Hooks can be turned off by settings Sotdae does not control; say so
+    // instead of showing an empty chat forever.
+    this.quiet = setTimeout(() => {
+      if (!this.ready) {
+        host.setState(
+          'unavailable',
+          'Claude Code has not reported anything yet. A prompt in the terminal may be waiting, or settings such as disableAllHooks, allowManagedHooksOnly, or allowedHttpHookUrls turn off the hooks Sotdae needs.',
+        );
+      }
+    }, FIRST_EVENT_TIMEOUT_MS);
+    this.quiet.unref();
   }
 
   handle(event: HookEvent, reply: HookReply): void {
     if (!this.ready) {
       this.ready = true;
+      clearTimeout(this.quiet);
       this.host.setState('ready');
     }
     const name = event.hook_event_name;
     if (name !== 'PermissionRequest') reply.send({});
+    if (!(HOOK_EVENTS as readonly string[]).includes(name)) return;
+    // Claude Code went on, so an earlier request is no longer waiting; a tool
+    // call that finishes may be a parallel one, and settles only its own. A
+    // denial typed at the prompt ends the turn with an Interrupt from the
+    // terminal.
+    if (name !== 'PostToolUse' && name !== 'PostToolUseFailure') {
+      this.settle(name === 'Interrupt' && event.reason === 'permission_denied' && event.via === 'terminal' ? 'terminal' : 'agent');
+    }
     switch (name) {
       case 'UserPromptSubmit': {
-        this.settleAll('agent');
         const turnId = str(event.prompt_id) ?? randomBytes(6).toString('hex');
         this.turnId = turnId;
         this.host.emit({ type: 'turn_started', turnId });
@@ -217,20 +266,18 @@ export class ClaudeSession implements AgentDriver {
       case 'PostToolUseFailure':
         return this.toolFinished(event, event.is_interrupt === true ? 'declined' : 'failed');
       case 'Stop':
-        this.settleAll('agent');
         return this.finishTurn('completed');
       case 'StopFailure':
-        this.settleAll('agent');
         return this.finishTurn('failed', str(event.error_details) ?? str(event.error) ?? 'The turn failed.');
       case 'Interrupt':
-        this.settleAll('agent');
         return this.finishTurn('interrupted');
-      case 'SessionEnd':
-        return this.settleAll('agent');
     }
   }
 
   async prompt(text: string): Promise<void> {
+    // Typed text would land in Claude Code's open prompt and could pick one
+    // of its options.
+    if (this.approvals.size > 0) throw new AgentError('unsupported', 'Answer the open request first.');
     // Paste it as one block (bracketed paste), so line breaks do not submit
     // early, then press Enter. Escape characters would end the paste.
     const clean = text.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
@@ -240,7 +287,9 @@ export class ClaudeSession implements AgentDriver {
   }
 
   async interrupt(): Promise<void> {
-    // Esc stops the current turn in Claude Code's interface.
+    // Esc stops the current turn in Claude Code's interface; at an open
+    // prompt it declines the request, so the prompt must be Claude Code's.
+    this.settle('agent');
     this.host.writeTerminal('\x1b');
   }
 
@@ -248,8 +297,19 @@ export class ClaudeSession implements AgentDriver {
     this.approvals.answer(approvalId, choiceId);
   }
 
+  terminalInput(): boolean {
+    // The person at the keyboard takes over every request a phone could
+    // still answer. A request the phone only shows stays until Claude Code
+    // reports how it ended. The key that takes over is not passed on, so it
+    // cannot pick an option in the prompt Claude Code shows next.
+    if (this.held.size === 0) return false;
+    this.settle('terminal', (approvalId) => this.held.has(approvalId));
+    return true;
+  }
+
   close(): void {
-    this.settleAll('agent');
+    clearTimeout(this.quiet);
+    this.settle('agent');
   }
 
   private toolStarted(event: HookEvent): void {
@@ -257,17 +317,18 @@ export class ClaudeSession implements AgentDriver {
     const name = label(str(event.tool_name) ?? '', 128, 'tool');
     if (!id) return;
     const input = record(event.tool_input);
-    this.tools.set(id, { name, input: JSON.stringify(input) });
     const title = summarize(toolTitle(name, input, this.cwd));
     this.host.emit({ type: 'tool', id, name, title: title.text, status: 'running', ...(title.truncated ? { truncated: true } : {}) });
     // Show the change before it is made, so a phone can review it while asked.
-    if (Object.hasOwn(FILE_TOOLS, name)) for (const diff of plannedDiffs(id, name, input, this.cwd)) this.host.emit(diff);
+    const diffs = Object.hasOwn(FILE_TOOLS, name) ? plannedDiffs(id, name, input, this.cwd) : [];
+    for (const diff of diffs) this.host.emit(diff);
+    this.tools.set(id, { name, input: JSON.stringify(input), diffCut: diffs.some((d) => d.truncated), asked: false });
   }
 
   private toolFinished(event: HookEvent, status: ToolEvent['status']): void {
     const id = str(event.tool_use_id);
     if (!id) return;
-    this.settleWhere('terminal', (p) => p.toolUseId === id);
+    this.settle('agent', (_, toolId) => toolId === id);
     const name = label(str(event.tool_name) ?? this.tools.get(id)?.name ?? '', 128, 'tool');
     this.tools.delete(id);
     const input = record(event.tool_input);
@@ -293,45 +354,57 @@ export class ClaudeSession implements AgentDriver {
     const toolName = str(event.tool_name) ?? '';
     const input = record(event.tool_input);
     const inputJson = JSON.stringify(input);
-    // PermissionRequest has no tool_use_id: match the call PreToolUse announced.
+    // PermissionRequest has no tool_use_id: match the oldest call PreToolUse
+    // announced with the same tool and input that has no request yet.
     let toolUseId: string | undefined;
-    for (const [id, tool] of this.tools) if (tool.name === toolName && tool.input === inputJson) toolUseId = id;
-    if (toolUseId) this.settleWhere('terminal', (p) => p.toolUseId === toolUseId);
+    let tool: { diffCut: boolean; asked: boolean } | undefined;
+    for (const [id, candidate] of this.tools) {
+      if (candidate.name === toolName && candidate.input === inputJson && !candidate.asked) {
+        toolUseId = id;
+        tool = candidate;
+        tool.asked = true;
+        break;
+      }
+    }
 
     const id = `a${this.nextApproval++}`;
-    const { choices, decide } = approvalChoices(toolName, input, event.permission_suggestions);
-    const detail = summarize(approvalDetail(toolName, input, this.cwd));
-    const approval: ApprovalEvent = {
-      type: 'approval',
+    const offered = this.phoneApprovals ? approvalChoices(toolName, input, event.permission_suggestions) : { choices: [], decide: () => null };
+    // An edit is reviewed in its planned diff; without a whole one it cannot be.
+    const approval = approvalEvent({
       id,
-      ...(toolUseId ? { toolId: toolUseId } : {}),
+      toolId: toolUseId,
       title: approvalTitle(toolName, input),
-      detail: detail.text,
-      choices,
-    };
-    this.pending.set(id, { toolUseId, reply });
-    reply.onAbort(() => {
-      this.pending.delete(id);
-      this.approvals.settle(id, 'agent');
+      detail: approvalDetail(toolName, input),
+      incomplete: Object.hasOwn(DIFF_TOOLS, toolName) && (tool === undefined || tool.diffCut),
+      choices: offered.choices,
     });
-    this.approvals.add(approval, (choiceId) => {
-      this.pending.delete(id);
-      reply.send({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: decide(choiceId) } });
-    });
-  }
-
-  private settleWhere(by: 'terminal' | 'agent', match: (pending: PendingApproval) => boolean): void {
-    for (const [id, pending] of [...this.pending]) {
-      if (!match(pending)) continue;
-      this.pending.delete(id);
-      // Close the held hook without a decision; the agent has moved on.
-      pending.reply.send({});
-      this.approvals.settle(id, by);
+    // A request no phone may answer goes straight to Claude Code's prompt.
+    if (approval.choices.length === 0) reply.send({});
+    else {
+      this.held.set(id, reply);
+      reply.onAbort(() => {
+        this.held.delete(id);
+        this.approvals.settle(id, 'agent');
+      });
     }
+    this.approvals.add(approval, (choiceId) => {
+      this.held.delete(id);
+      const decision = offered.decide(choiceId);
+      reply.send(decision ? { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } } : {});
+    });
   }
 
-  private settleAll(by: 'terminal' | 'agent'): void {
-    this.settleWhere(by, () => true);
+  /**
+   * Settles the open approvals `match` selects (all by default), releasing
+   * their held hooks without a decision, so Claude Code's own prompt decides.
+   */
+  private settle(by: 'terminal' | 'agent', match: (approvalId: string, toolId: string | undefined) => boolean = () => true): void {
+    for (const event of this.approvals.events()) {
+      if (!match(event.id, event.toolId)) continue;
+      this.held.get(event.id)?.send({});
+      this.held.delete(event.id);
+      this.approvals.settle(event.id, by);
+    }
   }
 
   private finishTurn(status: 'completed' | 'interrupted' | 'failed', error?: string): void {
@@ -446,43 +519,62 @@ function approvalTitle(toolName: string, input: Record<string, unknown>): string
   return label(`Use ${toolName}?`, 256, 'Use this tool?');
 }
 
-function approvalDetail(toolName: string, input: Record<string, unknown>, cwd: string): string {
-  if (toolName === 'ExitPlanMode') return str(input.plan) ?? '';
-  if (toolName === 'AskUserQuestion') {
-    return questionsOf(input)
-      .map((q) => [q.question, ...q.options.map((o) => `• ${o.label}`)].join('\n'))
-      .join('\n\n');
+/**
+ * What the request is about, exactly as Claude Code reported it: the command,
+ * the file and how it changes (the change itself is in the planned diff), the
+ * plan, the question, or else the whole tool input.
+ */
+function approvalDetail(toolName: string, input: Record<string, unknown>): string {
+  switch (toolName) {
+    case 'Bash':
+      if (typeof input.command === 'string') return input.command;
+      break;
+    case 'Edit':
+    case 'MultiEdit':
+    case 'Write': {
+      const path = str(input.file_path);
+      if (path !== undefined) return input.replace_all === true ? `${path}\n\nReplaces every occurrence.` : path;
+      break;
+    }
+    case 'ExitPlanMode':
+      if (typeof input.plan === 'string') return input.plan;
+      break;
+    case 'AskUserQuestion':
+      return questionsOf(input)
+        .map((q) => [q.question, ...q.options.map((o) => `• ${o.label}`)].join('\n'))
+        .join('\n\n');
   }
-  return toolTitle(toolName, input, cwd);
+  return JSON.stringify(input, null, 2);
 }
 
 type Decision = Record<string, unknown>;
 
 const DENY: Decision = { behavior: 'deny', message: 'The user declined this from the Sotdae app.' };
 
-/** The choices a phone gets, and the hook decision each one sends. */
+/** The choices a phone gets, and the hook decision each one sends; null sends no decision. */
 function approvalChoices(
   toolName: string,
   input: Record<string, unknown>,
   suggestions: unknown,
-): { choices: ApprovalChoice[]; decide: (choiceId: string) => Decision } {
+): { choices: ApprovalChoice[]; decide: (choiceId: string) => Decision | null } {
   if (toolName === 'AskUserQuestion') {
     const questions = questionsOf(input);
     const only = questions[0];
     // One single-choice question can be answered on the phone; anything more
     // involved stays in the terminal.
     if (questions.length !== 1 || !only || only.multiSelect || only.options.length === 0) {
-      return { choices: [], decide: () => DENY };
+      return { choices: [], decide: () => null };
     }
     const options = only.options.slice(0, 7);
     return {
       choices: [
         ...options.map((o, i): ApprovalChoice => ({ id: `o${i}`, label: label(o.label, 64, `Option ${i + 1}`), kind: 'other' })),
-        { id: 'deny', label: 'Answer in the terminal', kind: 'deny' },
+        // Leaves the question to Claude Code's prompt, without answering it.
+        { id: 'terminal', label: 'Answer in the terminal', kind: 'other' },
       ],
       decide: (choiceId) => {
-        const option = options[Number(choiceId.slice(1))];
-        if (choiceId === 'deny' || !option) return DENY;
+        const option = /^o\d$/.test(choiceId) ? options[Number(choiceId.slice(1))] : undefined;
+        if (!option) return null;
         return { behavior: 'allow', updatedInput: { ...input, answers: { [only.question]: option.label } } };
       },
     };
@@ -492,11 +584,11 @@ function approvalChoices(
   const updates = new Map<string, unknown>();
   if (toolName !== 'ExitPlanMode' && Array.isArray(suggestions)) {
     for (const suggestion of suggestions.slice(0, 4)) {
-      const text = suggestionLabel(record(suggestion));
-      if (!text) continue;
+      const shown = suggestionChoice(record(suggestion));
+      if (!shown) continue;
       const id = `s${updates.size}`;
       updates.set(id, suggestion);
-      choices.push({ id, label: text, kind: 'other' });
+      choices.push({ id, ...shown, kind: 'other' });
     }
   }
   choices.push({ id: 'deny', label: 'Deny', kind: 'deny' });
@@ -514,17 +606,53 @@ function approvalChoices(
   };
 }
 
-function suggestionLabel(suggestion: Record<string, unknown>): string | null {
+/** Where a permission update is saved, as the hooks reference names the destinations. */
+const DESTINATIONS: Record<string, string> = {
+  session: 'for the rest of this session',
+  localSettings: "in this project's .claude/settings.local.json",
+  projectSettings: "in this project's .claude/settings.json, shared with everyone who uses the repository",
+  userSettings: 'in ~/.claude/settings.json, for every project',
+};
+
+/** Modes a phone may switch to: none that stops Claude Code from asking about commands. */
+const PHONE_MODES: Record<string, string> = { acceptEdits: 'Accept file edits without asking' };
+
+/**
+ * A suggested permission update as a phone choice: a label and the scope that
+ * says what it changes and where it is saved. Null for an update the phone
+ * does not offer: a deny or ask rule, an unknown type or destination, a mode
+ * that skips prompts, or one whose description does not fit.
+ */
+function suggestionChoice(suggestion: Record<string, unknown>): { label: string; scope: string } | null {
+  const destination = DESTINATIONS[str(suggestion.destination) ?? ''];
+  if (!destination) return null;
+  let shown: { label: string; scope: string } | null = null;
   switch (suggestion.type) {
-    case 'addRules':
-      return suggestion.behavior === 'allow' ? "Allow, and don't ask again" : null;
-    case 'addDirectories':
-      return 'Allow, and allow this directory';
-    case 'setMode':
-      if (suggestion.mode === 'acceptEdits') return 'Allow, and accept edits';
-      return typeof suggestion.mode === 'string' ? label(`Allow, and switch to ${suggestion.mode} mode`, 64, 'Allow') : null;
+    case 'addRules': {
+      if (suggestion.behavior !== 'allow' || !Array.isArray(suggestion.rules) || suggestion.rules.length === 0) return null;
+      const rules = suggestion.rules.map((r) => {
+        const rule = record(r);
+        const tool = str(rule.toolName) ?? '?';
+        const content = str(rule.ruleContent);
+        return content === undefined ? `${tool} (any use)` : `${tool}(${content})`;
+      });
+      shown = { label: "Allow, and don't ask again", scope: `Saves the allow rule ${rules.join(', ')} ${destination}.` };
+      break;
+    }
+    case 'addDirectories': {
+      if (!Array.isArray(suggestion.directories) || suggestion.directories.length === 0) return null;
+      const dirs = suggestion.directories.map((d) => str(d) ?? '?');
+      shown = { label: 'Allow, and allow this directory', scope: `Gives access to ${dirs.join(', ')} ${destination}.` };
+      break;
+    }
+    case 'setMode': {
+      const mode = PHONE_MODES[str(suggestion.mode) ?? ''];
+      if (!mode) return null;
+      shown = { label: 'Allow, and accept edits', scope: `${mode} ${destination}.` };
+      break;
+    }
   }
-  return null;
+  return shown && shown.scope.length <= MAX_CHOICE_SCOPE ? shown : null;
 }
 
 export class ClaudeAdapter implements AgentAdapter {
@@ -532,6 +660,11 @@ export class ClaudeAdapter implements AgentAdapter {
   readonly label = 'Claude Code';
   readonly executable = 'claude';
   private readonly hooks = new HookServer();
+  private readonly phoneApprovals: boolean;
+
+  constructor(options: ClaudeOptions = {}) {
+    this.phoneApprovals = options.phoneApprovals === true;
+  }
 
   start(): Promise<void> {
     return this.hooks.start();
@@ -553,31 +686,31 @@ export class ClaudeAdapter implements AgentAdapter {
 
   launch(options: LaunchOptions): AgentLaunch {
     const token = randomBytes(32).toString('base64url');
-    const session = new ClaudeSession(options.host, options.cwd);
+    const session = new ClaudeSession(options.host, options.cwd, { phoneApprovals: this.phoneApprovals });
     const unregister = this.hooks.register(options.sessionId, token, (event, reply) => session.handle(event, reply));
-    const hook = {
-      type: 'http',
-      url: this.hooks.url(options.sessionId),
-      // The token comes from the environment, so it is not in the argv that
-      // other local users can see.
-      headers: { Authorization: `Bearer $${HOOK_TOKEN_ENV}` },
-      allowedEnvVars: [HOOK_TOKEN_ENV],
-    };
+    const hook = { type: 'http', url: this.hooks.url(options.sessionId), headers: { Authorization: `Bearer ${token}` } };
+    const permissionHook = this.phoneApprovals ? { ...hook, timeout: PERMISSION_TIMEOUT_S, statusMessage: PERMISSION_STATUS } : hook;
     const settings = {
-      hooks: Object.fromEntries(
-        HOOK_EVENTS.map((name) => [name, [{ hooks: [name === 'PermissionRequest' ? { ...hook, timeout: PERMISSION_TIMEOUT_S } : hook] }]]),
-      ),
+      hooks: Object.fromEntries(HOOK_EVENTS.map((name) => [name, [{ hooks: [name === 'PermissionRequest' ? permissionHook : hook] }]])),
     };
+    // The token is in a settings file only the user can read, not in the argv
+    // that other local users can see, and not in the environment that every
+    // command Claude Code runs would inherit.
+    const dir = mkdtempSync(join(tmpdir(), 'sotdae-claude-'));
+    const file = join(dir, 'settings.json');
+    writeFileSync(file, JSON.stringify(settings), { mode: 0o600 });
     return {
-      command: [options.executable, '--settings', JSON.stringify(settings)],
-      env: { [HOOK_TOKEN_ENV]: token },
+      command: [options.executable, '--settings', file],
+      env: {},
       driver: {
         prompt: (text) => session.prompt(text),
         interrupt: () => session.interrupt(),
         approve: (id, choice) => session.approve(id, choice),
+        terminalInput: () => session.terminalInput(),
         close: () => {
           unregister();
           session.close();
+          rmSync(dir, { recursive: true, force: true });
         },
       },
     };
