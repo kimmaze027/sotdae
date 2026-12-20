@@ -72,8 +72,8 @@ A Node.js CLI that runs its TypeScript sources directly.
   agent events for replay.
 - `agents/`: the adapter contract and one adapter each for Claude Code
   (HTTP hooks) and Codex (app server and remote terminal interface); see
-  [adapters.md](adapters.md). `approvals.ts` makes the phone and the
-  terminal answer the same approval, first answer wins.
+  [adapters.md](adapters.md). `approvals.ts` settles each approval exactly
+  once, by the first answer the host sees from the phone or the terminal.
 - `push.ts`: each paired phone's push token and mutes, and the notifier that
   sends "approval needed" and "turn finished/failed" through the Expo push
   service to phones that are not connected; see [privacy.md](privacy.md).
@@ -149,10 +149,12 @@ An agent session (version 2):
 3. The chat attaches with `streams: ["agent"]`, the terminal view with the
    default `["terminal"]`; both can be open at once.
 4. An approval goes to the phone as an `approval` event while the agent's own
-   prompt stays in the terminal. The first answer wins: a phone's answer goes
-   back through the same documented interface (the held hook response, or
-   the app server request's response), and `approval_resolved` closes the
-   card everywhere.
+   prompt stays in the terminal. The host decides it once, by the first answer
+   it sees: a phone's answer goes back through the same documented interface
+   (the app server request's response, or, with Claude Code phone approvals
+   turned on, the held hook response), and `approval_resolved` closes the
+   card everywhere. Claude Code requests are answered in the terminal unless
+   phone approvals are turned on; see [adapters.md](adapters.md#approvals).
 5. When an approval waits, or a turn ends, and a paired phone with push on is
    not connected, the host waits 3 seconds and then sends a notification
    with only the event type and opaque ids. Tapping it opens the chat, which

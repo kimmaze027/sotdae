@@ -113,6 +113,14 @@ and it never trusts notification data for content.
   registered is dropped.
 - The host logs whether push is on, muted, or off for a device, and failed
   deliveries by device id. It never logs the token.
+- Forgetting a computer on the phone tells it to delete the phone's token. If
+  the computer is out of reach at that moment, it keeps the token and may
+  keep sending notifications until the app reaches it again: the app keeps
+  the forgotten computer's address and key, retries when it starts or comes
+  to the foreground, and then deletes them. While the app is open it does not
+  show notifications from a computer that is not paired. To stop pushes for
+  good right away, revoke the device on the computer
+  (`sotdae-host devices revoke`).
 
 ### Turning it off
 
@@ -127,6 +135,21 @@ and it never trusts notification data for content.
 
 ## On the phone
 
-The device key, paired hosts, and mute settings are in the OS secure store
-(Keychain on iOS, Android Keystore-backed storage). Conversations and terminal
-output are kept in memory while the app runs and are not written to storage.
+The device key, paired hosts, computers forgotten while out of reach (until
+they are told to stop pushing), and mute settings are in the OS secure store
+(Keychain on iOS, Android Keystore-backed storage); on iOS the items are
+readable only on this device after the first unlock. Conversations and
+terminal output are kept in memory while the app runs and are not written to
+storage.
+
+## On the computer: Claude Code hook token
+
+Each Claude Code session reports to the daemon with a random bearer token in
+a settings file only the user can read, deleted when the session ends. It is
+not in the command line or in the environment, so commands Claude Code runs
+do not inherit it. A program running as the same user can still read the
+file while the session runs; with the token it could post made-up hook events
+for that session: chat text, approval cards (and their notifications), or
+events that close an open card. It cannot approve anything: a phone's answer
+only reaches the request it was given for, and a closed card leaves the
+request to the terminal.
