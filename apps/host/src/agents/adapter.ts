@@ -54,6 +54,12 @@ export interface AgentDriver {
   interrupt(): Promise<void>;
   /** Answers an open approval. Throws AgentError `not_found` when it is settled. */
   approve(approvalId: string, choiceId: string): Promise<void>;
+  /**
+   * Someone typed into the session's terminal; runs before the input reaches
+   * the agent, so an adapter can hand open requests back to the terminal.
+   * Returns true when the input did that and must not reach the agent.
+   */
+  terminalInput?(): boolean;
   /** The session's process ended: release everything. */
   close(): void;
 }

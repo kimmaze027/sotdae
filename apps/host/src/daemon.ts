@@ -32,6 +32,10 @@ export interface DaemonOptions {
   log: Logger;
   /** Name shown on the phone; printable, 1-64 characters. Default: the computer's name. */
   hostName?: string;
+  /** Preset ids to offer (`shell`, `bash`, `claude`, `codex`); all that are installed by default. */
+  presetIds?: string[];
+  /** Let a phone answer Claude Code's permission requests; see docs/adapters.md. */
+  claudePhoneApprovals?: boolean;
   /** Test seams. */
   spawn?: SpawnPty;
   addresses?: () => string[];
@@ -60,8 +64,12 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const path = options.presetsPath ?? mergePaths(process.env.PATH, await loginShellPath(shell));
   const env = sessionEnv(process.env, path);
   // The state directory is private to the user, so only they can reach the sockets in it.
-  const adapters = options.agents ?? [new ClaudeAdapter(), new CodexAdapter(options.stateDir)];
-  const presets = detectPresets(shell, path, adapters);
+  const adapters = options.agents ?? [
+    new ClaudeAdapter({ phoneApprovals: options.claudePhoneApprovals === true }),
+    new CodexAdapter(options.stateDir),
+  ];
+  const wanted = options.presetIds;
+  const presets = detectPresets(shell, path, adapters).filter((p) => !wanted || wanted.includes(p.id));
   const agents = await setUpAgents(adapters, presets, env, log);
   const sessions = new SessionManager({
     defaultCwd: homedir(),

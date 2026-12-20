@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import QRCode from 'qrcode';
 import { escapeUnprintable, isPrintable } from '@sotdae/protocol';
 import { DaemonNotRunningError, controlRequest, type ControlMessage, type DaemonStatus, type PairingInfo } from './control.ts';
-import { DEFAULT_PORT, HOST_VERSION, startDaemon } from './daemon.ts';
+import { DEFAULT_PORT, HOST_VERSION, startDaemon, type DaemonOptions } from './daemon.ts';
 import { DeviceStore } from './devices.ts';
 import { consoleLogger } from './log.ts';
 import { MAX_HOST_NAME } from './network.ts';
@@ -25,6 +25,12 @@ Options:
     --port <port>       TCP port (default: ${DEFAULT_PORT}).
     --listen <address>  Address to listen on (default: 0.0.0.0, all IPv4 interfaces).
     --name <name>       Host name shown on the phone (default: this computer's name).
+    --presets <ids>     Offer only these presets, comma-separated: shell, bash,
+                        claude, codex (default: every one that is installed).
+    --claude-phone-approvals
+                        Let the phone answer Claude Code's permission requests.
+                        A held request shows a waiting message in the terminal;
+                        typing in the terminal takes it back (docs/adapters.md).
   pair:
     --ttl <seconds>     How long the code stays valid (default: 300).
     --address <addr>    Address the phone should use; repeat for several.
@@ -37,6 +43,8 @@ Options:
 
 class UsageError extends Error {}
 
+const PRESET_IDS = ['shell', 'bash', 'claude', 'codex'];
+
 function fail(message: string): never {
   process.stderr.write(`sotdae-host: ${message}\n`);
   process.exit(1);
@@ -46,9 +54,9 @@ function formatTime(ms: number | null): string {
   return ms === null ? 'never' : new Date(ms).toLocaleString();
 }
 
-async function start(stateDir: string, port: number, listen: string, hostName: string | undefined): Promise<void> {
+async function start(options: Omit<DaemonOptions, 'log'>): Promise<void> {
   const log = consoleLogger();
-  const daemon = await startDaemon({ stateDir, port, listen, log, ...(hostName === undefined ? {} : { hostName }) });
+  const daemon = await startDaemon({ ...options, log });
   let stopping = false;
   const stop = async (signal: string) => {
     if (stopping) return;
@@ -188,6 +196,8 @@ async function main(argv: string[]): Promise<void> {
       port: { type: 'string' },
       listen: { type: 'string' },
       name: { type: 'string' },
+      presets: { type: 'string' },
+      'claude-phone-approvals': { type: 'boolean' },
       ttl: { type: 'string' },
       address: { type: 'string', multiple: true },
       uri: { type: 'boolean' },
@@ -216,7 +226,18 @@ async function main(argv: string[]): Promise<void> {
       if (name !== undefined && (name.trim().length === 0 || name.length > MAX_HOST_NAME || !isPrintable(name))) {
         throw new UsageError(`--name must be 1-${MAX_HOST_NAME} printable characters`);
       }
-      return start(stateDir, port, values.listen ?? '0.0.0.0', name?.trim());
+      const presetIds = values.presets?.split(',').map((id) => id.trim());
+      if (presetIds && (presetIds.length === 0 || presetIds.some((id) => !PRESET_IDS.includes(id)))) {
+        throw new UsageError(`--presets takes a comma-separated list of ${PRESET_IDS.join(', ')}`);
+      }
+      return start({
+        stateDir,
+        port,
+        listen: values.listen ?? '0.0.0.0',
+        ...(name === undefined ? {} : { hostName: name.trim() }),
+        ...(presetIds === undefined ? {} : { presetIds }),
+        claudePhoneApprovals: values['claude-phone-approvals'] ?? false,
+      });
     }
     case 'pair': {
       const ttl = Number(values.ttl ?? 300);
