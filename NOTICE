@@ -8,3 +8,7 @@ project's git history.
 
 This product bundles third-party software. Each component, its version,
 license, and copyright notice are listed in THIRD_PARTY_NOTICES.md.
+
+apps/mobile was created from Expo's blank-typescript template,
+Copyright (c) 2015-present 650 Industries, Inc. (aka Expo), licensed under the
+MIT License (see LICENSES/MIT-expo-template.txt).
