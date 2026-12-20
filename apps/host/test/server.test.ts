@@ -73,7 +73,7 @@ function sendRaw(frame: Uint8Array | string): Promise<{ code: number; frames: nu
 
 test('pairing, then reconnecting with the stored device key', async () => {
   const { client, deviceKey } = await pairNewDevice('Pixel');
-  assert.equal(client.welcome.version, 1);
+  assert.equal(client.welcome.version, 2);
   assert.equal(client.host.name, 'test-host');
   assert.deepEqual(client.welcome.presets.map((p) => p.id), ['cat', 'sh']);
   assert.equal(host.devices.list().some((d) => d.name === 'Pixel'), true);

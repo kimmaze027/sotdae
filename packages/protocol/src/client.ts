@@ -16,17 +16,21 @@ import {
   type RejectReason,
 } from './handshake.ts';
 import {
+  AGENT_PROTOCOL_VERSION,
   MAX_DATA_BYTES,
   ProtocolError,
   SUPPORTED_PROTOCOL_VERSIONS,
   decodeServerMessage,
   encodeClientMessage,
+  type AgentMessage,
   type ClientMessage,
   type ErrorCode,
   type ExitMessage,
   type OutputMessage,
+  type PushSettings,
   type ServerMessage,
   type SessionInfo,
+  type StreamName,
   type Welcome,
 } from './messages.ts';
 import { IKInitiator, NoiseError, type KeyPair, type TransportSession } from './noise.ts';
@@ -103,6 +107,8 @@ export interface ConnectOptions {
   timeoutMs?: number;
   /** Time allowed for each request. Default 15 s. */
   requestTimeoutMs?: number;
+  /** Protocol versions to offer. Default: every version this build supports. */
+  versions?: readonly number[];
 }
 
 export interface CloseInfo {
@@ -118,9 +124,10 @@ export interface CloseInfo {
 export type ClientEvent =
   | OutputMessage
   | ExitMessage
+  | AgentMessage
   | { t: 'sessions'; sessions: SessionInfo[] };
 
-type ReplyType = Exclude<ServerMessage['t'], 'welcome' | 'output' | 'exit' | 'error'>;
+type ReplyType = Exclude<ServerMessage['t'], 'welcome' | 'output' | 'exit' | 'agent' | 'error'>;
 type ReplyOf<T extends ReplyType> = Extract<ServerMessage, { t: T }>;
 type RequestMessage = Extract<ClientMessage, { id: number }>;
 
@@ -195,6 +202,7 @@ export class SotdaeClient {
       let socket: SocketLike;
       let transport: TransportSession | null = null;
       let host: { name: string; id: string } | null = null;
+      const offered = options.versions ?? SUPPORTED_PROTOCOL_VERSIONS;
       const initiator = new IKInitiator({
         prologue: NOISE_PROLOGUE,
         staticKey: options.deviceKey,
@@ -257,7 +265,7 @@ export class SotdaeClient {
             host = answer.host;
             const hello: ClientMessage = {
               t: 'hello',
-              versions: [...SUPPORTED_PROTOCOL_VERSIONS],
+              versions: [...offered],
               client: options.client,
             };
             socket.send(transport.encrypt(encodeClientMessage(hello)));
@@ -266,7 +274,7 @@ export class SotdaeClient {
           // From here on every message is authenticated by the Noise channel.
           const message = decodeServerMessage(transport.decrypt(bytes));
           if (message.t === 'welcome' && host) {
-            if (!SUPPORTED_PROTOCOL_VERSIONS.includes(message.version)) {
+            if (!offered.includes(message.version)) {
               return fail(
                 new ConnectError('unsupported_version', `The host chose protocol version ${message.version}, which was not offered.`, {
                   authenticated: true,
@@ -304,6 +312,11 @@ export class SotdaeClient {
     return this.closed !== null;
   }
 
+  /** True when the host speaks version 2: agent events, approvals, prompts, push. */
+  get supportsAgents(): boolean {
+    return this.welcome.version >= AGENT_PROTOCOL_VERSION;
+  }
+
   onEvent(listener: (event: ClientEvent) => void): () => void {
     this.eventListeners.add(listener);
     return () => this.eventListeners.delete(listener);
@@ -333,12 +346,41 @@ export class SotdaeClient {
     return (await this.request({ t: 'create', id: 0, ...options }, 'created')).session;
   }
 
-  /** Starts streaming a session; buffered output from `fromSeq` is replayed. */
-  attach(sessionId: string, fromSeq?: number): Promise<ReplyOf<'attached'>> {
+  /**
+   * Starts streaming a session; buffered stream messages from `fromSeq` are
+   * replayed. `streams` needs version 2; the default is terminal output only.
+   */
+  attach(sessionId: string, fromSeq?: number, streams?: StreamName[]): Promise<ReplyOf<'attached'>> {
     return this.request(
-      fromSeq === undefined ? { t: 'attach', id: 0, sessionId } : { t: 'attach', id: 0, sessionId, fromSeq },
+      {
+        t: 'attach',
+        id: 0,
+        sessionId,
+        ...(fromSeq === undefined ? {} : { fromSeq }),
+        ...(streams === undefined ? {} : { streams }),
+      },
       'attached',
     );
+  }
+
+  /** Answers an agent's approval request (version 2). */
+  async approve(sessionId: string, approvalId: string, choiceId: string): Promise<void> {
+    await this.request({ t: 'approve', id: 0, sessionId, approvalId, choiceId }, 'ack');
+  }
+
+  /** Sends the next prompt to a session's agent (version 2). */
+  async prompt(sessionId: string, text: string): Promise<void> {
+    await this.request({ t: 'prompt', id: 0, sessionId, text }, 'ack');
+  }
+
+  /** Stops the agent's current turn (version 2). */
+  async interrupt(sessionId: string): Promise<void> {
+    await this.request({ t: 'interrupt', id: 0, sessionId }, 'ack');
+  }
+
+  /** Replaces this device's push notification settings on the host (version 2). */
+  async setPush(settings: PushSettings): Promise<void> {
+    await this.request({ t: 'push', id: 0, ...settings }, 'ack');
   }
 
   async detach(sessionId: string): Promise<void> {
@@ -430,7 +472,7 @@ export class SotdaeClient {
       return;
     }
 
-    if (message.t === 'output' || message.t === 'exit') return this.emit(message);
+    if (message.t === 'output' || message.t === 'exit' || message.t === 'agent') return this.emit(message);
     if (message.t === 'error' && message.id === undefined) {
       this.hostError = { code: message.code, message: message.message };
       return;

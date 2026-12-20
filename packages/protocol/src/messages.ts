@@ -4,12 +4,20 @@
 // that newer peers can add optional fields without a version bump; removing or
 // changing a field needs a new protocol version.
 import { z } from 'zod';
+import { agentEventSchema, agentInfoSchema, agentKindSchema } from './agent.ts';
 import { utf8Decode, utf8Encode } from './bytes.ts';
 import { printableText } from './text.ts';
 
-/** Protocol versions this build can speak, newest last. */
-export const SUPPORTED_PROTOCOL_VERSIONS: readonly number[] = [1];
-export const PROTOCOL_VERSION = 1;
+/**
+ * Protocol versions this build can speak, newest last. Version 2 adds agent
+ * events and the requests that answer them; see docs/protocol.md.
+ */
+export const SUPPORTED_PROTOCOL_VERSIONS: readonly number[] = [1, 2];
+export const PROTOCOL_VERSION = 2;
+/** The first version with agent events, `approve`, `prompt`, `interrupt`, and `push`. */
+export const AGENT_PROTOCOL_VERSION = 2;
+/** Largest prompt sent with `prompt`, in UTF-16 code units. */
+export const MAX_PROMPT_TEXT = 8 * 1024;
 
 /**
  * Largest raw byte count carried by one `input` or `output` message. Base64
@@ -65,6 +73,11 @@ export const attachSchema = z.object({
    * buffered output from there; omit it to get everything still buffered.
    */
   fromSeq: seq.optional(),
+  /**
+   * Version 2: which stream messages to send. `terminal` is output, `agent` is
+   * agent events; `exit` comes with either. Default `["terminal"]`.
+   */
+  streams: z.array(z.enum(['terminal', 'agent'])).min(1).max(2).optional(),
 });
 
 export const detachSchema = z.object({ t: z.literal('detach'), id: requestId, sessionId });
@@ -77,6 +90,46 @@ export const resizeSchema = z.object({ t: z.literal('resize'), sessionId, cols, 
 /** Liveness check; the host answers with `pong` and the same id. */
 export const pingSchema = z.object({ t: z.literal('ping'), id: requestId });
 
+/** Version 2: answers an approval request with one of its choices. Reply: `ack`. */
+export const approveSchema = z.object({
+  t: z.literal('approve'),
+  id: requestId,
+  sessionId,
+  approvalId: z.string().min(1).max(128),
+  choiceId: z.string().min(1).max(64),
+});
+
+/** Version 2: sends the next prompt to the session's agent. Reply: `ack`. */
+export const promptSchema = z.object({
+  t: z.literal('prompt'),
+  id: requestId,
+  sessionId,
+  text: z.string().min(1).max(MAX_PROMPT_TEXT),
+});
+
+/** Version 2: stops the agent's current turn. Reply: `ack`. */
+export const interruptSchema = z.object({ t: z.literal('interrupt'), id: requestId, sessionId });
+
+/**
+ * Version 2: this device's push notification settings on this host, replacing
+ * any earlier ones. `token` null turns push off for the device. Reply: `ack`.
+ */
+export const pushSchema = z.object({
+  t: z.literal('push'),
+  id: requestId,
+  token: z
+    .object({
+      /** The push service that issued the token. */
+      service: z.literal('expo'),
+      token: z.string().min(1).max(256).regex(/^[\x21-\x7e]+$/),
+    })
+    .nullable(),
+  /** No notifications from this host at all. */
+  muted: z.boolean(),
+  /** No notifications for these sessions. */
+  mutedSessions: z.array(sessionId).max(256),
+});
+
 export const clientMessageSchema = z.discriminatedUnion('t', [
   helloSchema,
   listSessionsSchema,
@@ -87,6 +140,10 @@ export const clientMessageSchema = z.discriminatedUnion('t', [
   inputSchema,
   resizeSchema,
   pingSchema,
+  approveSchema,
+  promptSchema,
+  interruptSchema,
+  pushSchema,
 ]);
 
 // --- Host to client ---------------------------------------------------------
@@ -95,6 +152,8 @@ export const presetSchema = z.object({
   id: z.string().max(64),
   label: shortText,
   command,
+  /** Version 2: sessions from this preset run with an agent adapter. */
+  agent: agentKindSchema.optional(),
 });
 
 export const sessionInfoSchema = z.object({
@@ -112,6 +171,8 @@ export const sessionInfoSchema = z.object({
   exitCode: z.number().int().nullable(),
   /** Sequence number of the last stream message (0 before any output). */
   lastSeq: seq,
+  /** Version 2: present for sessions that run an agent adapter. */
+  agent: agentInfoSchema.optional(),
 });
 
 export const welcomeSchema = z.object({
@@ -143,6 +204,8 @@ export const attachedSchema = z.object({
 export const detachedSchema = z.object({ t: z.literal('detached'), id: requestId, sessionId });
 export const killedSchema = z.object({ t: z.literal('killed'), id: requestId, sessionId });
 export const pongSchema = z.object({ t: z.literal('pong'), id: requestId });
+/** Version 2: the request with this id was carried out. */
+export const ackSchema = z.object({ t: z.literal('ack'), id: requestId });
 
 export const errorCodeSchema = z.enum([
   'bad_request',
@@ -153,6 +216,8 @@ export const errorCodeSchema = z.enum([
   'internal',
   /** The device was revoked; sent without an id right before close code 4009. */
   'revoked',
+  /** Version 2: the session has no agent adapter, or the agent cannot do this now. */
+  'unsupported',
 ]);
 
 export const errorSchema = z.object({
@@ -165,6 +230,13 @@ export const errorSchema = z.object({
 
 /** Terminal output. `seq` increases by one per stream message of a session. */
 export const outputSchema = z.object({ t: z.literal('output'), sessionId, seq, data });
+
+/**
+ * Version 2: an agent event. It takes a sequence number from the same counter
+ * as `output` and `exit`; version 1 connections never receive it and see a gap
+ * in the numbers instead.
+ */
+export const agentMessageSchema = z.object({ t: z.literal('agent'), sessionId, seq, event: agentEventSchema });
 
 /** The session's process ended; the last stream message of a session. */
 export const exitSchema = z.object({
@@ -186,6 +258,8 @@ export const serverMessageSchema = z.discriminatedUnion('t', [
   errorSchema,
   outputSchema,
   exitSchema,
+  ackSchema,
+  agentMessageSchema,
 ]);
 
 export type ClientMessage = z.infer<typeof clientMessageSchema>;
@@ -197,6 +271,9 @@ export type SessionInfo = z.infer<typeof sessionInfoSchema>;
 export type ErrorCode = z.infer<typeof errorCodeSchema>;
 export type OutputMessage = z.infer<typeof outputSchema>;
 export type ExitMessage = z.infer<typeof exitSchema>;
+export type AgentMessage = z.infer<typeof agentMessageSchema>;
+export type PushSettings = Omit<z.infer<typeof pushSchema>, 't' | 'id'>;
+export type StreamName = 'terminal' | 'agent';
 export type SessionsMessage = z.infer<typeof sessionsSchema>;
 
 export class ProtocolError extends Error {

@@ -1,6 +1,8 @@
 # Sotdae protocol
 
-Version 1. This document specifies how the Sotdae app on a phone talks to
+Versions 1 and 2. Version 2 adds structured agent events and the requests
+that answer them ([Version 2: agent events](#version-2-agent-events)); a
+version 2 host still serves version 1 phones. This document specifies how the Sotdae app on a phone talks to
 `sotdae-host` on a computer: pairing, the encrypted handshake, and the
 application messages. The reference implementation is
 [`packages/protocol`](../packages/protocol); the host side lives in
@@ -206,13 +208,13 @@ redefines a field needs a new protocol version. Schemas, with limits, are in
 The first message from the phone is `hello`:
 
 ```json
-{ "t": "hello", "versions": [1], "client": { "name": "Sotdae", "version": "0.1.0" } }
+{ "t": "hello", "versions": [1, 2], "client": { "name": "Sotdae", "version": "0.1.0" } }
 ```
 
 The host picks the highest version in both lists and answers `welcome`:
 
 ```json
-{ "t": "welcome", "version": 1, "host": { "name": "studio-mac", "version": "0.1.0" },
+{ "t": "welcome", "version": 2, "host": { "name": "studio-mac", "version": "0.1.0" },
   "presets": [ { "id": "shell", "label": "Shell (zsh)", "command": ["/bin/zsh", "-l"] } ] }
 ```
 
@@ -239,7 +241,7 @@ Messages without a reply:
 
 Errors: `{t:"error", id?, code, message}` with `code` one of `bad_request`,
 `unsupported_version`, `not_found`, `spawn_failed`, `limit`, `internal`,
-`revoked`. An error without `id` is about the connection; `revoked` and
+`revoked`, and, in version 2, `unsupported`. An error without `id` is about the connection; `revoked` and
 `unsupported_version` are followed by a close.
 
 A session is described by:
@@ -283,9 +285,77 @@ from there, then continues live:
   example the alternate screen) that the replay alone cannot restore.
 - `fromSeq` newer than `lastSeq + 1`: treated as `lastSeq + 1`.
 
-A client sees no gaps or duplicates within one attachment. This is the hook
+A client sees no duplicates and no reordering within one attachment. In
+version 2, agent events take sequence numbers from the same counter; a
+version 1 connection never receives them, so it sees gaps where they were,
+and a client that attaches to terminal output only sees the same gaps. A
+client must therefore treat `seq` as increasing, not as contiguous. This is the hook
 for resumable sessions: a later version can keep a larger or persistent
 buffer without changing the messages.
+
+## Version 2: agent events
+
+A session started from a preset with an `agent` field (`claude` or `codex`)
+runs under a host adapter that reads the agent CLI's documented interfaces
+and turns them into structured events; see [adapters.md](adapters.md). The
+session is still a terminal: everything in version 1 works unchanged, and the
+agent's own prompts stay answerable there.
+
+Everything in this section needs version 2 on the connection. A host never
+sends a version 2 message on a version 1 connection, and answers a version 2
+request on one with `bad_request`.
+
+### Additions to version 1 messages
+
+| Message | Field | Meaning |
+| --- | --- | --- |
+| `welcome.presets[]` | `agent?` | `"claude"` or `"codex"`: sessions from this preset get agent events. |
+| session description | `agent?` | `{kind, version, state, problem?}`. `version` is the CLI's own version string or null; `state` is `starting`, `ready`, or `unavailable`, with `problem` saying why (for example a CLI too old for the interface the adapter needs). |
+| `attach` | `streams?` | `["terminal"]` (default), `["agent"]`, or both. `exit` comes with either. |
+
+A version 1 client ignores the new fields, as it ignores every unknown field.
+
+### Agent stream messages
+
+```json
+{ "t": "agent", "sessionId": "k3J9...", "seq": 42, "event": { "type": "turn_started", "turnId": "t1" } }
+```
+
+`seq` comes from the session's counter (see above), so agent events and
+terminal output have one order. `attach` with `streams` including `agent`
+replays buffered agent events from `fromSeq` like output. A host should
+buffer agent events apart from terminal output, so that a busy terminal does
+not push the conversation out of the replay.
+
+| `event.type` | Fields | Meaning |
+| --- | --- | --- |
+| `turn_started` | `turnId` | The agent started working on a prompt. |
+| `turn_finished` | `turnId` (or null), `status`, `error?` | `status` is `completed`, `interrupted`, or `failed`. |
+| `message` | `id`, `role`, `text`, `done` | A chunk of a user or assistant message. Chunks with the same `id` are appended in order; `done` marks the last one. Streaming text arrives as several chunks. At most 8 KiB of text per chunk. |
+| `tool` | `id`, `name`, `title`, `status`, `result?`, `truncated?` | A tool call. Later events with the same `id` replace the state: `running`, then `completed`, `failed`, or `declined`. `title` summarizes the input (a command line, a path); `result` is the start or end of the output. Each at most 2 KiB. |
+| `diff` | `id`, `toolId?`, `path`, `change`, `unified`, `additions`, `deletions`, `truncated` | The change to one file as a unified diff without the `---`/`+++` header, at most 8 KiB; `truncated` says the rest is in the terminal. `change` is `add`, `modify`, `delete`, or `rename`. Later events with the same `id` replace earlier ones. |
+| `approval` | `id`, `toolId?`, `title`, `detail`, `choices` | The agent waits for a decision. Each choice is `{id, label, kind}` with `kind` `approve`, `deny`, or `other` (the agent's own options). No choices means the request can only be answered in the terminal. |
+| `approval_resolved` | `id`, `choiceId` (or null), `by` | The request is settled: by a phone (`phone`), in the terminal (`terminal`), or the agent moved on (`agent`). |
+| `error` | `message` | Something failed in the agent or the adapter. |
+
+Unknown event types are a protocol error in version 2; new types need a new
+protocol version.
+
+### Agent requests
+
+| Request | Reply | Notes |
+| --- | --- | --- |
+| `{t:"approve", id, sessionId, approvalId, choiceId}` | `{t:"ack", id}` | Answers an approval. `not_found` if it was already settled, for example in the terminal. |
+| `{t:"prompt", id, sessionId, text}` | `{t:"ack", id}` | Sends the next prompt (1 to 8192 code units) the way the user would type it. |
+| `{t:"interrupt", id, sessionId}` | `{t:"ack", id}` | Stops the current turn. |
+| `{t:"push", id, token, muted, mutedSessions}` | `{t:"ack", id}` | Replaces this device's push settings on this host; see [privacy.md](privacy.md). `token` is `{service:"expo", token}` or null. |
+
+`approve`, `prompt`, and `interrupt` on a session without an agent adapter,
+or whose adapter is unavailable, fail with `unsupported`.
+
+The terminal always stays usable. An approval is open in two places at once,
+the phone and the agent's own prompt; the first answer wins and the host
+reports the outcome with `approval_resolved`.
 
 ## Threat model
 
