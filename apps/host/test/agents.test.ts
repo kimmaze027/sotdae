@@ -84,6 +84,7 @@ test('a phone answers an approval once, prompts, and interrupts', async () => {
       id: 'a1',
       title: 'Run this command?',
       detail: 'touch file',
+      truncated: false,
       choices: [
         { id: 'allow', label: 'Allow', kind: 'approve' },
         { id: 'deny', label: 'Deny', kind: 'deny' },
@@ -110,7 +111,7 @@ test('an approval still open when the session ends is settled before exit', asyn
   const session = await client.createSession({ preset: 'agent', cols: 80, rows: 24 });
   await client.attach(session.id, 1, ['agent']);
   agent.approvals.at(-1)!.add(
-    { type: 'approval', id: 'a1', title: 'Change this file?', detail: 'hello.py', choices: [{ id: 'allow', label: 'Allow', kind: 'approve' }] },
+    { type: 'approval', id: 'a1', title: 'Change this file?', detail: 'hello.py', truncated: false, choices: [{ id: 'allow', label: 'Allow', kind: 'approve' }] },
     () => {},
   );
   const tail: string[] = [];

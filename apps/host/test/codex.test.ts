@@ -93,8 +93,8 @@ test('a recorded session becomes a conversation with a command, a diff, and two 
 
   const command = events.filter((e) => e.type === 'tool' && e.id === 'call_1_1');
   assert.deepEqual(command.map((e) => e.type === 'tool' && [e.name, e.title, e.status]), [
-    ['shell', 'touch made-by-codex.txt', 'running'],
-    ['shell', 'touch made-by-codex.txt', 'completed'],
+    ['shell', "/bin/zsh -lc 'touch made-by-codex.txt'", 'running'],
+    ['shell', "/bin/zsh -lc 'touch made-by-codex.txt'", 'completed'],
   ]);
 
   const approvals = events.filter((e) => e.type === 'approval');
@@ -105,7 +105,11 @@ test('a recorded session becomes a conversation with a command, a diff, and two 
       ['Apply these changes?', 'call_3_0', ['Yes', 'Yes, for this session', 'No', 'No, and stop']],
     ],
   );
-  assert.equal(approvals[0]!.type === 'approval' && approvals[0]!.detail, 'touch made-by-codex.txt\n\nCreate the demo file?');
+  // The command exactly as the app server will run it, not a summary of its actions.
+  assert.equal(
+    approvals[0]!.type === 'approval' && approvals[0]!.detail,
+    "/bin/zsh -lc 'touch made-by-codex.txt'\n\nDirectory: /tmp/demo\nReason: Create the demo file?",
+  );
   assert.deepEqual(
     events.filter((e) => e.type === 'approval_resolved').map((e) => e.type === 'approval_resolved' && [e.choiceId, e.by]),
     [

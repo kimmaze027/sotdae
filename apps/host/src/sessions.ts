@@ -613,7 +613,9 @@ export class SessionManager {
 
   write(id: string, data: Uint8Array): void {
     const session = this.require(id);
-    if (session.state === 'running') session.pty.write(data);
+    if (session.state !== 'running') return;
+    if (session.driver?.terminalInput?.()) return;
+    session.pty.write(data);
   }
 
   resize(id: string, cols: number, rows: number): void {

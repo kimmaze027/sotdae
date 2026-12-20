@@ -1,6 +1,7 @@
-// Open approvals of one session. An approval is open in two places at once,
-// the phone and the agent's own prompt in the terminal: the first answer wins,
-// and `approval_resolved` reports how it was settled.
+// Open approvals of one session. The host settles each one exactly once:
+// a phone's answer, the terminal, or the agent moving on, whichever the
+// adapter sees first; `approval_resolved` reports how, and a later answer
+// from a phone is refused.
 import type { ApprovalEvent } from '@sotdae/protocol';
 import { AgentError, type AgentHost } from './adapter.ts';
 
@@ -24,8 +25,13 @@ export class Approvals {
     this.host.emit(event);
   }
 
-  has(id: string): boolean {
-    return this.open.has(id);
+  get size(): number {
+    return this.open.size;
+  }
+
+  /** The open approvals, oldest first. */
+  events(): ApprovalEvent[] {
+    return [...this.open.values()].map((open) => open.event);
   }
 
   /** A phone's answer. */
