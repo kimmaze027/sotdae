@@ -40,7 +40,9 @@ function fence(text) {
 function render() {
   const sections = [];
 
-  for (const entry of listInstalledLicenses(['--filter', APP, '--prod'])) {
+  // `APP...` also selects the workspace packages the app depends on (such as
+  // @sotdae/protocol), whose own dependencies ship in the app bundle.
+  for (const entry of listInstalledLicenses(['--filter', `${APP}...`, '--prod'])) {
     const manifest = readJson(join(entry.path, 'package.json'));
     // Prebuilt binaries for one OS or CPU differ per machine, so listing them
     // would make this file depend on where it was generated.
