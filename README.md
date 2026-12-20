@@ -11,24 +11,74 @@ carved bird that keeps watch. The app does the same for the coding agents
 (such as Claude Code or Codex) that you run on your own machines: see what
 they are doing from your phone and answer when they need you.
 
-> **Status: pre-alpha.** The repository holds the project scaffolding and an
-> empty Expo app. There is no feature code, no release, and no stable
-> interface yet.
+> **Status: pre-alpha.** Milestone 1 works on a LAN: pair a phone with a
+> computer, start sessions, and use their terminals. There is no release and
+> no stable interface yet. See the [roadmap](docs/roadmap.md).
 
-## Quick start
+## Getting started
 
 Requirements: Node.js 26 (see [`.nvmrc`](.nvmrc)) and pnpm 12 (pinned in
-`package.json` under `packageManager`).
+`package.json` under `packageManager`). The host runs on macOS or Linux
+(Linux also needs a C/C++ toolchain for `node-pty`). Windows is not supported
+yet.
 
 ```sh
 git clone https://github.com/kimmaze027/sotdae.git
 cd sotdae
 pnpm install
-pnpm --filter @sotdae/mobile start
 ```
 
-`expo start` prints a QR code. Open it with Expo Go on a phone, or press `i` /
-`a` for an iOS simulator or Android emulator.
+### 1. Start the host on your computer
+
+```sh
+pnpm host start
+```
+
+`sotdae-host` listens on port 7310 on your LAN and runs sessions in
+pseudo-terminals under your own login. Agent CLIs (`claude`, `codex`) are
+offered as presets when they are on your `PATH`; Sotdae starts the official
+CLI unchanged and never sees your agent credentials. Details and options:
+[apps/host/README.md](apps/host/README.md).
+
+### 2. Build the app on your phone
+
+The app is an Expo development build (it uses native modules that Expo Go
+does not configure):
+
+```sh
+cd apps/mobile
+pnpm android   # Android device or emulator (Android SDK, JDK 17)
+pnpm ios       # iOS device or simulator (Xcode)
+```
+
+See [apps/mobile/README.md](apps/mobile/README.md) for native-module and
+network requirements.
+
+### 3. Pair
+
+```sh
+pnpm host pair
+```
+
+Scan the QR code from the app's **Pair** screen. The code works once and
+expires after 5 minutes; anyone who scans it in time can control your
+computer, so do not share it. On a simulator or emulator, use
+`pnpm host pair --uri` and paste the link instead.
+
+The phone must reach the computer directly: same network, and no firewall
+blocking port 7310.
+
+### 4. Use it
+
+Open the computer, start a session from a preset, and type. Sessions keep
+running when the phone disconnects. Remove a phone with
+`pnpm host devices list` and `pnpm host devices revoke <id>`.
+
+<p>
+  <img src="docs/images/m1-pair.png" alt="Pair screen asking to confirm a pairing code" width="200">
+  <img src="docs/images/m1-sessions.png" alt="Sessions list with presets and two running bash sessions" width="200">
+  <img src="docs/images/m1-terminal.png" alt="A bash session with the keyboard and the extra-keys row" width="200">
+</p>
 
 ## Configuration
 
@@ -40,22 +90,24 @@ into the app bundle, so they must never hold secrets.
 ## Architecture
 
 ```text
+apps/host/          sotdae-host: daemon and CLI (Node.js)
 apps/mobile/        Expo app (iOS, Android), TypeScript
+packages/protocol/  Wire protocol, Noise handshake, and client, shared by both
 assets/             Brand sources: logo.svg, favicon.svg, and derived rasters
 scripts/            License, notices, DCO, and brand-asset scripts
-docs/               Project documentation
+docs/               Architecture, protocol, roadmap, licensing
 license-policy.json Dependency license policy (see docs/licensing.md)
 ```
 
-It is a pnpm workspace. The mobile app is created from Expo's blank TypeScript
-template. The design for connecting the app to agents on your computers is not
-written yet; it will live in `docs/` before any feature code lands.
+Components, data flow, and trust boundaries: [docs/architecture.md](docs/architecture.md).
+Wire format, handshake, and threat model: [docs/protocol.md](docs/protocol.md).
 
 ## Development
 
 ```sh
 pnpm typecheck               # TypeScript in every workspace
 pnpm lint                    # ESLint (eslint-config-expo)
+pnpm test                    # protocol and host tests (node:test)
 pnpm license:check           # every dependency's license against the policy
 pnpm license:notices         # regenerate THIRD_PARTY_NOTICES.md
 pnpm license:notices:check   # fail when THIRD_PARTY_NOTICES.md is stale
@@ -72,7 +124,7 @@ Brand rasters (app icon, adaptive icon, splash, favicons) are generated from
 `assets/logo.svg` and `assets/favicon.svg` by
 `scripts/render-brand-assets.sh` (needs `rsvg-convert` and ImageMagick).
 
-CI runs typecheck, lint, the license check, the notices check, dependency
+CI runs typecheck, lint, tests, the license check, the notices check, dependency
 review, and the DCO check on every pull request. See
 [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
 
